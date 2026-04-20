@@ -1,0 +1,1092 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+import cv2
+
+import plant_row_runner as runner
+
+
+CONFIG_PATH = Path(__file__).resolve().with_name("plant_row_gui_config.json")
+
+
+def ensure_ros_python_available() -> None:
+    ros_dist_path = Path("/opt/ros/noetic/lib/python3/dist-packages")
+    system_dist_path = Path("/usr/lib/python3/dist-packages")
+    for path in (ros_dist_path, system_dist_path):
+        text = str(path)
+        if path.exists() and text not in sys.path:
+            sys.path.append(text)
+
+
+def normalize_device_path(source: str) -> str:
+    text = str(source).strip()
+    if text.isdigit():
+        return f"/dev/video{text}"
+    return text
+
+
+def list_v4l2_devices() -> list[str]:
+    try:
+        result = subprocess.run(
+            ["v4l2-ctl", "--list-devices"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception:
+        return ["/dev/video0"]
+
+    devices: list[str] = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("/dev/video"):
+            devices.append(stripped)
+    return devices or ["/dev/video0"]
+
+
+def query_v4l2_capabilities(device: str) -> dict[str, dict[str, list[str]]]:
+    result = subprocess.run(
+        ["v4l2-ctl", "-d", device, "--list-formats-ext"],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    capabilities: dict[str, dict[str, list[str]]] = {}
+    current_format = ""
+    current_size = ""
+    for line in result.stdout.splitlines():
+        fmt_match = re.search(r"\[\d+\]:\s+'([^']+)'", line)
+        if fmt_match:
+            current_format = fmt_match.group(1)
+            capabilities.setdefault(current_format, {})
+            continue
+        size_match = re.search(r"Size:\s+Discrete\s+(\d+x\d+)", line)
+        if size_match and current_format:
+            current_size = size_match.group(1)
+            capabilities[current_format].setdefault(current_size, [])
+            continue
+        fps_match = re.search(r"\(([\d.]+)\s+fps\)", line)
+        if fps_match and current_format and current_size:
+            fps_text = fps_match.group(1)
+            fps_list = capabilities[current_format][current_size]
+            if fps_text not in fps_list:
+                fps_list.append(fps_text)
+    if not capabilities:
+        raise RuntimeError(f"No V4L2 capabilities found for {device}")
+    return capabilities
+
+
+def query_can_state(channel: str) -> str:
+    try:
+        result = subprocess.run(
+            ["ip", "-details", "link", "show", channel],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception:
+        return "Unavailable"
+
+    text = result.stdout
+    match = re.search(r"state\s+([A-Z]+)", text)
+    if match:
+        return match.group(1)
+    if "<NOARP,UP" in text or ",UP" in text:
+        return "UP"
+    return "UNKNOWN"
+
+
+def load_saved_config() -> dict[str, str]:
+    try:
+        if not CONFIG_PATH.exists():
+            return {}
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(config: dict[str, str]) -> None:
+    CONFIG_PATH.write_text(json.dumps(config, indent=2, ensure_ascii=True), encoding="utf-8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Plant row runner GUI")
+    parser.add_argument("--model", required=True, help="Path to .rknn or .onnx model")
+    parser.add_argument("--require-npu", action="store_true", help="Require .rknn model and NPU backend")
+    parser.add_argument("--source", default="/dev/video0", help="Camera index, /dev/videoX, or video file")
+    parser.add_argument("--classes", type=int, required=True)
+    parser.add_argument("--target-class", type=int, default=0)
+    parser.add_argument("--conf-thres", type=float, default=0.25)
+    parser.add_argument("--iou-thres", type=float, default=0.45)
+    parser.add_argument("--mask-thres", type=float, default=0.5)
+    parser.add_argument("--center-width-ratio", type=float, default=1.0)
+    parser.add_argument("--bottom-ratio", type=float, default=0.6)
+    parser.add_argument("--max-fps", type=float, default=8.0)
+    parser.add_argument("--cv-threads", type=int, default=1)
+    parser.add_argument("--npu-cores", default="0_1_2", choices=["auto", "0", "1", "2", "0_1", "1_2", "0_1_2"])
+    parser.add_argument("--camera-width", type=int, default=1280)
+    parser.add_argument("--camera-height", type=int, default=720)
+    parser.add_argument("--camera-fps", type=int, default=30)
+    parser.add_argument("--camera-fourcc", default="MJPG")
+    parser.add_argument("--flip", choices=["none", "horizontal", "vertical", "both"], default="none")
+    parser.add_argument("--period-ms", type=int, default=20)
+    parser.add_argument("--interface", default="socketcan")
+    parser.add_argument("--channel", default="can0")
+    parser.add_argument("--bitrate", type=int, default=500000)
+    parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
+    parser.add_argument("--cruise-vx", type=float, default=0.20)
+    parser.add_argument("--max-vx", type=float, default=0.35)
+    parser.add_argument("--max-wz", type=float, default=20.0)
+    parser.add_argument("--steer-sign", type=float, default=-1.0)
+    parser.add_argument("--kp-offset", type=float, default=24.0)
+    parser.add_argument("--kp-heading", type=float, default=0.22)
+    parser.add_argument("--heading-deadband-deg", type=float, default=4.0)
+    parser.add_argument("--max-offset-norm", type=float, default=0.10)
+    parser.add_argument("--low-pass", type=float, default=0.35)
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.28)
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.22)
+    parser.add_argument("--lost-stop-frames", type=int, default=4)
+    parser.add_argument("--startup-unlock-cycles", type=int, default=8)
+    parser.add_argument("--low-beam", action="store_true")
+    parser.add_argument("--no-control", action="store_true", help="Show GUI only without sending vehicle control")
+    parser.add_argument("--ros-image-topic", default="/linerun/preview/compressed")
+    parser.add_argument("--ros-status-topic", default="/linerun/status")
+    parser.add_argument("--ros-preview-width", type=int, default=960)
+    parser.add_argument("--ros-preview-height", type=int, default=540)
+    parser.add_argument("--window-width", type=int, default=1280)
+    parser.add_argument("--debug", action="store_true")
+    return parser.parse_args()
+
+
+class RosSubscriberBridge:
+    def __init__(self, image_topic: str, status_topic: str) -> None:
+        self.image_topic = image_topic
+        self.status_topic = status_topic
+        self._lock = threading.Lock()
+        self._started = False
+        self._last_frame_b64: str | None = None
+        self._last_status: dict[str, str] = {}
+        self._last_frame_ts = 0.0
+
+    def start(self) -> None:
+        if self._started:
+            return
+        ensure_ros_python_available()
+        try:
+            import rospy  # type: ignore
+            from sensor_msgs.msg import CompressedImage  # type: ignore
+            from std_msgs.msg import String  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("ROS subscribe mode requires rospy, sensor_msgs, and std_msgs") from exc
+
+        self._rospy = rospy
+        if not rospy.core.is_initialized():
+            rospy.init_node("plant_row_gui", anonymous=True, disable_signals=True)
+        rospy.Subscriber(self.image_topic, CompressedImage, self._on_image, queue_size=1)
+        rospy.Subscriber(self.status_topic, String, self._on_status, queue_size=10)
+        self._started = True
+
+    def _on_image(self, msg) -> None:
+        frame_b64 = base64.b64encode(bytes(msg.data)).decode("ascii")
+        with self._lock:
+            self._last_frame_b64 = frame_b64
+            self._last_frame_ts = time.monotonic()
+
+    def _on_status(self, msg) -> None:
+        try:
+            payload = json.loads(msg.data)
+        except Exception:
+            payload = {"state": "ERROR", "backend": "invalid_status_json"}
+        with self._lock:
+            self._last_status = {str(key): str(value) for key, value in payload.items()}
+
+    def snapshot(self) -> tuple[str | None, dict[str, str], float]:
+        with self._lock:
+            return self._last_frame_b64, dict(self._last_status), self._last_frame_ts
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_frame_b64 = None
+            self._last_status = {}
+            self._last_frame_ts = 0.0
+
+
+class PlantRowGUI:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.runtime_args = copy.deepcopy(args)
+        self.saved_config = load_saved_config()
+        self.root = tk.Tk()
+        self.screen_width = int(self.root.winfo_screenwidth())
+        self.screen_height = int(self.root.winfo_screenheight())
+        self.root.title("Plant Row Runner GUI")
+        window_width = min(self.screen_width, max(1200, int(self.screen_width * 0.96)))
+        window_height = min(self.screen_height, max(800, int(self.screen_height * 0.92)))
+        self.root.geometry(f"{window_width}x{window_height}+0+0")
+        self.root.minsize(1100, 760)
+        self.root.configure(bg="#1e1f22")
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        cv2.setNumThreads(max(1, int(args.cv_threads)))
+        cv2.setUseOptimized(True)
+
+        if args.require_npu and Path(args.model).suffix.lower() != ".rknn":
+            raise SystemExit("error: --require-npu requires a .rknn model")
+
+        self.pipeline = None
+        self.backend = "pending"
+        self.direction_mode = self.saved_config.get("direction", "forward")
+        self.ros_bridge = RosSubscriberBridge(args.ros_image_topic, args.ros_status_topic)
+        self.roscore_process: subprocess.Popen | None = None
+        self.runner_process: subprocess.Popen | None = None
+
+        self.capture: cv2.VideoCapture | None = None
+        self.sender: runner.CommandSender | None = None
+        self.worker: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self.closing = False
+        self.last_photo: tk.PhotoImage | None = None
+        self.last_frame_b64: str | None = None
+        self.right_panel_width = max(320, min(460, int(window_width * 0.24)))
+        self.video_target_width = max(640, window_width - self.right_panel_width - 48)
+        self.video_target_height = max(480, window_height - 110)
+        self.camera_devices = list_v4l2_devices()
+        self.camera_caps: dict[str, dict[str, list[str]]] = {}
+        self.can_status_var = tk.StringVar(value="Unknown")
+        self.latest_status = {
+            "state": "READY",
+            "backend": self.backend,
+            "fps": "0.0",
+            "offset_px": "0.0",
+            "offset_norm": "0.000",
+            "heading_deg": "0.00",
+            "cmd_vx": "0.000",
+            "cmd_wz": "0.00",
+            "sent_vx": "0.000",
+            "sent_wz": "0.00",
+            "fb_gear": "-",
+            "fb_vx": "-",
+            "fb_wz": "-",
+            "fb_unlock": "-",
+            "waiting_unlock": "-",
+            "fb_estop": "-",
+            "fb_remote": "-",
+            "lost_frames": "0",
+        }
+        self.latest_lock = threading.Lock()
+        self.worker_error: str | None = None
+
+        self._build_layout()
+        self.refresh_can_status()
+        signal.signal(signal.SIGINT, self.handle_sigint)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(40, self.refresh_ui)
+        self.root.after(150, self.auto_connect_can_on_launch)
+
+    def _terminate_process(self, process: subprocess.Popen | None) -> None:
+        if process is None or process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                process.terminate()
+            except Exception:
+                return
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    return
+            process.wait(timeout=2.0)
+
+    def ensure_ros_master(self) -> None:
+        if self.roscore_process is not None and self.roscore_process.poll() is None:
+            return
+        ros_env = os.environ.copy()
+        ros_python = "/opt/ros/noetic/lib/python3/dist-packages"
+        system_python = "/usr/lib/python3/dist-packages"
+        ros_home = "/tmp/linerun_ros_home"
+        Path(ros_home).mkdir(parents=True, exist_ok=True)
+        existing_pythonpath = ros_env.get("PYTHONPATH", "")
+        extra_paths = [ros_python, system_python]
+        merged = [path for path in extra_paths if path]
+        if existing_pythonpath:
+            merged.append(existing_pythonpath)
+        ros_env["PYTHONPATH"] = ":".join(merged)
+        ros_env["ROS_HOME"] = ros_home
+        self.roscore_process = subprocess.Popen(
+            ["/opt/ros/noetic/bin/roscore"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=ros_env,
+            start_new_session=True,
+        )
+        time.sleep(1.5)
+
+    def ensure_pipeline_ready(self) -> None:
+        if self.pipeline is not None:
+            return
+        args = self.runtime_args
+        runner.load_runtime_dependencies()
+        self.pipeline = runner.MaskPipeline(
+            model_path=args.model,
+            num_classes=args.classes,
+            target_class=args.target_class,
+            conf_thres=args.conf_thres,
+            iou_thres=args.iou_thres,
+            mask_thres=args.mask_thres,
+            npu_cores=args.npu_cores,
+            center_width_ratio=args.center_width_ratio,
+            debug=args.debug,
+        )
+        self.backend = getattr(self.pipeline.model, "backend", "unknown")
+        if args.require_npu and self.backend != "rknn":
+            raise RuntimeError(f"Require NPU but backend={self.backend}")
+        print(f"[gui] inference_backend={self.backend} model={args.model}", flush=True)
+        with self.latest_lock:
+            self.latest_status["backend"] = self.backend
+
+    def _build_layout(self) -> None:
+        container = ttk.Frame(self.root, padding=10)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(container)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        right = ttk.Frame(container, width=self.right_panel_width)
+        right.pack(side=tk.RIGHT, fill=tk.Y)
+        right.pack_propagate(False)
+
+        title = ttk.Label(left, text="Live View / Centerline / Vehicle Direction", font=("TkDefaultFont", 15, "bold"))
+        title.pack(anchor=tk.W, pady=(0, 8))
+
+        self.video_label = ttk.Label(left, text="Waiting to start video stream", anchor=tk.CENTER)
+        self.video_label.pack(fill=tk.BOTH, expand=True)
+        self.video_label.bind("<Configure>", self.on_video_label_resize)
+
+        controls = ttk.Frame(right)
+        controls.pack(fill=tk.X, pady=(0, 12))
+        ttk.Button(controls, text="Start", command=self.start_worker).pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(controls, text="Stop", command=self.stop_worker).pack(fill=tk.X)
+
+        can_frame = ttk.LabelFrame(right, text="CAN")
+        can_frame.pack(fill=tk.X, pady=(0, 12))
+        self.channel_var = tk.StringVar(value=str(self.saved_config.get("channel", self.args.channel)))
+        self.bitrate_var = tk.StringVar(value=str(self.saved_config.get("bitrate", self.args.bitrate)))
+        self.auto_connect_var = tk.BooleanVar(
+            value=str(self.saved_config.get("auto_connect_can", "true")).lower() in {"1", "true", "yes", "on"}
+        )
+        self._add_labeled_entry(can_frame, "Channel", self.channel_var)
+        self._add_labeled_entry(can_frame, "Bitrate", self.bitrate_var)
+        ttk.Checkbutton(can_frame, text="Auto Connect CAN", variable=self.auto_connect_var).pack(anchor=tk.W, padx=8, pady=4)
+        ttk.Button(can_frame, text="Connect CAN", command=self.connect_can_from_gui).pack(fill=tk.X, padx=8, pady=(2, 4))
+        can_status_row = ttk.Frame(can_frame)
+        can_status_row.pack(fill=tk.X, padx=8, pady=(0, 4))
+        ttk.Label(can_status_row, text="Status:", width=12).pack(side=tk.LEFT)
+        ttk.Label(can_status_row, textvariable=self.can_status_var).pack(side=tk.RIGHT)
+
+        config = ttk.LabelFrame(right, text="Camera")
+        config.pack(fill=tk.X, pady=(0, 12))
+        default_device = normalize_device_path(self.saved_config.get("source", self.args.source))
+        if default_device not in self.camera_devices:
+            self.camera_devices.insert(0, default_device)
+        self.source_var = tk.StringVar(value=default_device)
+        self.format_var = tk.StringVar(value=str(self.saved_config.get("camera_fourcc", self.args.camera_fourcc)))
+        self.resolution_var = tk.StringVar(
+            value=str(self.saved_config.get("resolution", f"{self.args.camera_width}x{self.args.camera_height}"))
+        )
+        self.camera_fps_var = tk.StringVar(value=str(self.saved_config.get("camera_fps", self.args.camera_fps)))
+        self.infer_fps_var = tk.StringVar(value=str(self.saved_config.get("max_fps", self.args.max_fps)))
+        self._add_labeled_combo(config, "Device", self.source_var, self.camera_devices, state="readonly")
+        ttk.Button(config, text="Refresh Camera Modes", command=self.refresh_camera_caps).pack(fill=tk.X, padx=8, pady=(2, 6))
+        self.format_combo = self._add_labeled_combo(config, "Format", self.format_var, [], state="readonly")
+        self.resolution_combo = self._add_labeled_combo(config, "Resolution", self.resolution_var, [], state="readonly")
+        self.fps_combo = self._add_labeled_combo(config, "Cam FPS", self.camera_fps_var, [], state="readonly")
+        self._add_labeled_entry(config, "Infer FPS", self.infer_fps_var)
+        self.source_var.trace_add("write", lambda *_: self.refresh_camera_caps())
+        self.format_var.trace_add("write", lambda *_: self.on_format_changed())
+        self.resolution_var.trace_add("write", lambda *_: self.on_resolution_changed())
+        self.refresh_camera_caps(show_error=False)
+
+        drive = ttk.LabelFrame(right, text="Drive")
+        drive.pack(fill=tk.X, pady=(0, 12))
+        saved_speed = self.saved_config.get("cruise_vx", f"{self.args.cruise_vx:.2f}")
+        self.cruise_vx_var = tk.StringVar(value=str(saved_speed))
+        self._add_labeled_entry(drive, "Speed", self.cruise_vx_var)
+        buttons_row = ttk.Frame(drive)
+        buttons_row.pack(fill=tk.X, padx=8, pady=4)
+        self.forward_button = ttk.Button(buttons_row, text="Forward", command=lambda: self.set_direction("forward"))
+        self.forward_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.reverse_button = ttk.Button(buttons_row, text="Reverse", command=lambda: self.set_direction("reverse"))
+        self.reverse_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+        self.direction_status = ttk.Label(drive, text="")
+        self.direction_status.pack(anchor=tk.W, padx=8, pady=(0, 4))
+        self.update_direction_ui()
+
+        info = ttk.LabelFrame(right, text="Status")
+        info.pack(fill=tk.X, pady=(0, 12))
+
+        self.info_labels: dict[str, ttk.Label] = {}
+        for key, title in [
+            ("state", "State"),
+            ("backend", "Backend"),
+            ("cmd_vx", "Cmd vx"),
+            ("cmd_wz", "Cmd wz"),
+            ("sent_vx", "Sent vx"),
+            ("sent_wz", "Sent wz"),
+            ("fb_gear", "FB gear"),
+            ("fb_vx", "FB vx"),
+            ("fb_wz", "FB wz"),
+            ("fb_unlock", "FB unlock"),
+            ("waiting_unlock", "Wait unlock"),
+            ("fb_estop", "FB estop"),
+            ("fb_remote", "FB remote"),
+            ("fps", "Infer FPS"),
+            ("offset_px", "Offset px"),
+            ("offset_norm", "Offset norm"),
+            ("heading_deg", "Heading deg"),
+            ("lost_frames", "Lost frames"),
+        ]:
+            row = ttk.Frame(info)
+            row.pack(fill=tk.X, padx=8, pady=4)
+            ttk.Label(row, text=f"{title}:", width=12).pack(side=tk.LEFT)
+            label = ttk.Label(row, text=self.latest_status[key])
+            label.pack(side=tk.RIGHT)
+            self.info_labels[key] = label
+
+        hint = ttk.LabelFrame(right, text="Legend")
+        hint.pack(fill=tk.X)
+        messages = [
+            "Red line: centerline",
+            "Cyan line: vehicle direction",
+            "Green area: segmentation mask",
+            "Set camera params before Start",
+            "Use Forward or Reverse buttons",
+            "Press Start to begin camera and inference",
+        ]
+        for text in messages:
+            ttk.Label(hint, text=text).pack(anchor=tk.W, padx=8, pady=3)
+
+    def _add_labeled_entry(self, parent: ttk.Widget, title: str, variable: tk.StringVar) -> None:
+        row = ttk.Frame(parent)
+        row.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row, text=f"{title}:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(row, textvariable=variable, width=14).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+    def _add_labeled_combo(
+        self,
+        parent: ttk.Widget,
+        title: str,
+        variable: tk.StringVar,
+        values: list[str],
+        state: str = "readonly",
+    ) -> ttk.Combobox:
+        row = ttk.Frame(parent)
+        row.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row, text=f"{title}:", width=12).pack(side=tk.LEFT)
+        combo = ttk.Combobox(row, textvariable=variable, values=values, state=state, width=14)
+        combo.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+        return combo
+
+    def on_video_label_resize(self, event: tk.Event) -> None:
+        self.video_target_width = max(320, int(event.width))
+        self.video_target_height = max(240, int(event.height))
+
+    def refresh_can_status(self) -> None:
+        self.can_status_var.set(query_can_state(self.channel_var.get().strip() or self.args.channel))
+
+    def connect_can(self, show_message: bool = True) -> None:
+        channel = self.channel_var.get().strip() or self.args.channel
+        bitrate = self.bitrate_var.get().strip() or str(self.args.bitrate)
+        result = subprocess.run(
+            [
+                "python3",
+                "/root/ugv/control/headless_control.py",
+                "--channel",
+                channel,
+                "--bitrate",
+                bitrate,
+                "setup-can",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.refresh_can_status()
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Failed to connect CAN")
+        if show_message:
+            messagebox.showinfo("CAN", result.stdout.strip() or f"{channel} connected")
+
+    def connect_can_from_gui(self) -> None:
+        try:
+            self.connect_can(show_message=True)
+            self.persist_current_settings()
+        except Exception as exc:
+            messagebox.showerror("CAN Error", str(exc))
+
+    def auto_connect_can_on_launch(self) -> None:
+        if self.auto_connect_var.get():
+            try:
+                self.connect_can(show_message=False)
+            except Exception:
+                self.refresh_can_status()
+
+    def set_direction(self, direction: str) -> None:
+        self.direction_mode = "reverse" if direction == "reverse" else "forward"
+        if self.sender is not None:
+            self.sender.request_unlock()
+        self.update_direction_ui()
+        if self.runner_process is not None and self.runner_process.poll() is None:
+            self.stop_worker()
+            self.start_worker()
+
+    def update_direction_ui(self) -> None:
+        if self.direction_mode == "reverse":
+            self.direction_status.configure(text="Selected: Reverse")
+        else:
+            self.direction_status.configure(text="Selected: Forward")
+
+    def current_cruise_vx(self) -> float:
+        try:
+            speed = abs(float(self.cruise_vx_var.get().strip()))
+        except Exception:
+            speed = abs(float(self.args.cruise_vx))
+        return speed if self.direction_mode == "forward" else -speed
+
+    def refresh_camera_caps(self, show_error: bool = True) -> None:
+        device = normalize_device_path(self.source_var.get())
+        try:
+            self.camera_caps = query_v4l2_capabilities(device)
+        except Exception as exc:
+            self.camera_caps = {}
+            self.format_combo["values"] = []
+            self.resolution_combo["values"] = []
+            self.fps_combo["values"] = []
+            if show_error:
+                messagebox.showerror("Camera Query Error", str(exc))
+            return
+
+        format_values = list(self.camera_caps.keys())
+        self.format_combo["values"] = format_values
+        if self.format_var.get() not in format_values:
+            self.format_var.set(format_values[0])
+        self.on_format_changed()
+
+    def on_format_changed(self) -> None:
+        fmt = self.format_var.get().strip()
+        resolutions = list(self.camera_caps.get(fmt, {}).keys())
+        self.resolution_combo["values"] = resolutions
+        if not resolutions:
+            self.resolution_var.set("")
+            self.fps_combo["values"] = []
+            self.camera_fps_var.set("")
+            return
+        if self.resolution_var.get() not in resolutions:
+            self.resolution_var.set(resolutions[0])
+        self.on_resolution_changed()
+
+    def on_resolution_changed(self) -> None:
+        fmt = self.format_var.get().strip()
+        resolution = self.resolution_var.get().strip()
+        fps_values = self.camera_caps.get(fmt, {}).get(resolution, [])
+        self.fps_combo["values"] = fps_values
+        if not fps_values:
+            self.camera_fps_var.set("")
+            return
+        if self.camera_fps_var.get() not in fps_values:
+            self.camera_fps_var.set(fps_values[0])
+
+    def build_runtime_args(self) -> argparse.Namespace:
+        args = copy.deepcopy(self.args)
+        args.source = normalize_device_path(self.source_var.get().strip() or self.args.source)
+        args.channel = self.channel_var.get().strip() or self.args.channel
+        args.bitrate = int(self.bitrate_var.get().strip())
+        args.camera_fourcc = self.format_var.get().strip() or self.args.camera_fourcc
+        resolution = self.resolution_var.get().strip()
+        width_text, height_text = resolution.lower().split("x", 1)
+        args.camera_width = int(width_text)
+        args.camera_height = int(height_text)
+        args.camera_fps = int(round(float(self.camera_fps_var.get().strip())))
+        args.max_fps = float(self.infer_fps_var.get().strip())
+        args.cruise_vx = self.current_cruise_vx()
+        return args
+
+    def build_runner_command(self, args: argparse.Namespace) -> list[str]:
+        runner_python = sys.executable
+        command = [
+            runner_python,
+            str(Path(__file__).resolve().with_name("plant_row_runner.py")),
+            "--model",
+            str(args.model),
+            "--source",
+            str(args.source),
+            "--classes",
+            str(args.classes),
+            "--target-class",
+            str(args.target_class),
+            "--conf-thres",
+            str(args.conf_thres),
+            "--iou-thres",
+            str(args.iou_thres),
+            "--mask-thres",
+            str(args.mask_thres),
+            "--center-width-ratio",
+            str(args.center_width_ratio),
+            "--bottom-ratio",
+            str(args.bottom_ratio),
+            "--max-fps",
+            str(args.max_fps),
+            "--cv-threads",
+            str(args.cv_threads),
+            "--npu-cores",
+            str(args.npu_cores),
+            "--camera-width",
+            str(args.camera_width),
+            "--camera-height",
+            str(args.camera_height),
+            "--camera-fps",
+            str(args.camera_fps),
+            "--camera-fourcc",
+            str(args.camera_fourcc),
+            "--flip",
+            str(args.flip),
+            "--period-ms",
+            str(args.period_ms),
+            "--interface",
+            str(args.interface),
+            "--channel",
+            str(args.channel),
+            "--bitrate",
+            str(args.bitrate),
+            "--gear",
+            str(args.gear),
+            "--cruise-vx",
+            str(args.cruise_vx),
+            "--max-vx",
+            str(args.max_vx),
+            "--max-wz",
+            str(args.max_wz),
+            "--steer-sign",
+            str(args.steer_sign),
+            "--kp-offset",
+            str(args.kp_offset),
+            "--kp-heading",
+            str(args.kp_heading),
+            "--heading-deadband-deg",
+            str(args.heading_deadband_deg),
+            "--max-offset-norm",
+            str(args.max_offset_norm),
+            "--low-pass",
+            str(args.low_pass),
+            "--lost-stop-frames",
+            str(args.lost_stop_frames),
+            "--startup-unlock-cycles",
+            str(args.startup_unlock_cycles),
+            "--ros-publish",
+            "--ros-image-topic",
+            str(self.args.ros_image_topic),
+            "--ros-status-topic",
+            str(self.args.ros_status_topic),
+            "--ros-preview-width",
+            str(min(self.video_target_width, 800)),
+            "--ros-preview-height",
+            str(min(self.video_target_height, 450)),
+        ]
+        if args.require_npu:
+            command.append("--require-npu")
+        if args.low_beam:
+            command.append("--low-beam")
+        if args.no_control:
+            command.append("--no-control")
+        if args.debug:
+            command.append("--debug")
+        return command
+
+    def build_runner_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        ros_python = "/opt/ros/noetic/lib/python3/dist-packages"
+        system_python = "/usr/lib/python3/dist-packages"
+        conda_rknn = "/opt/miniconda3/envs/py310/lib/python3.10/site-packages"
+        ros_home = "/tmp/linerun_ros_home"
+        Path(ros_home).mkdir(parents=True, exist_ok=True)
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        # Keep the current conda environment's packages first so cv2/numpy/rknnlite
+        # stay version-matched under Python 3.10. ROS/system paths come after that.
+        merged = [path for path in (conda_rknn, ros_python, system_python) if path]
+        if existing_pythonpath:
+            merged.append(existing_pythonpath)
+        env["PYTHONPATH"] = ":".join(merged)
+        env["ROS_HOME"] = ros_home
+        return env
+
+    def persist_current_settings(self) -> None:
+        config = {
+            "source": normalize_device_path(self.source_var.get().strip() or self.args.source),
+            "channel": self.channel_var.get().strip(),
+            "bitrate": self.bitrate_var.get().strip(),
+            "auto_connect_can": "true" if self.auto_connect_var.get() else "false",
+            "camera_fourcc": self.format_var.get().strip(),
+            "resolution": self.resolution_var.get().strip(),
+            "camera_fps": self.camera_fps_var.get().strip(),
+            "max_fps": self.infer_fps_var.get().strip(),
+            "cruise_vx": self.cruise_vx_var.get().strip(),
+            "direction": self.direction_mode,
+        }
+        try:
+            save_config(config)
+        except Exception as exc:
+            messagebox.showerror("Save Error", str(exc))
+
+    def start_worker(self) -> None:
+        if self.worker is not None and self.worker.is_alive():
+            return
+        if self.runner_process is not None and self.runner_process.poll() is None:
+            return
+        try:
+            self.runtime_args = self.build_runtime_args()
+        except ValueError as exc:
+            messagebox.showerror("Invalid Input", f"Please check camera, CAN, or speed values.\n{exc}")
+            return
+        if not self.runtime_args.no_control and self.auto_connect_var.get():
+            try:
+                self.connect_can(show_message=False)
+            except Exception as exc:
+                messagebox.showerror("CAN Error", str(exc))
+                return
+        self.persist_current_settings()
+        self.worker_error = None
+        self.stop_event.clear()
+        self.ros_bridge.reset()
+        with self.latest_lock:
+            self.latest_status["state"] = "STARTING"
+        self.clear_video_preview()
+        self.worker = threading.Thread(target=self.run_loop, name="plant-row-local-runner", daemon=True)
+        self.worker.start()
+
+    def stop_worker(self) -> None:
+        self.stop_event.set()
+        if self.worker is not None:
+            self.worker.join(timeout=2.0)
+        self._terminate_process(self.runner_process)
+        self.runner_process = None
+        self.worker = None
+        self.ros_bridge.reset()
+        with self.latest_lock:
+            self.latest_status = {
+                "state": "STOPPED",
+                "backend": self.backend,
+                "cmd_vx": "+0.000",
+                "cmd_wz": "+0.00",
+                "sent_vx": "+0.000",
+                "sent_wz": "+0.00",
+            }
+        self.clear_video_preview()
+
+    def handle_sigint(self, signum: int, frame) -> None:  # type: ignore[override]
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            self.on_close()
+        finally:
+            raise SystemExit(130)
+
+    def clear_video_preview(self) -> None:
+        self.last_frame_b64 = None
+        self.last_photo = None
+        self.video_label.configure(image="", text="Waiting to start video stream")
+
+    def run_loop(self) -> None:
+        args = self.runtime_args
+        capture = None
+        sender = None
+        try:
+            with self.latest_lock:
+                self.latest_status["state"] = "INIT"
+            self.ensure_pipeline_ready()
+            capture = runner.open_capture(args)
+            self.capture = capture
+
+            body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
+            steering_cmd = runner.SteeringCommand(gear=args.gear, speed=0.0, angle=0.0)
+            io_cmd = runner.IOCommand(light_mode="free" if args.low_beam else "auto", low_beam=bool(args.low_beam))
+
+            if not args.no_control:
+                sender = runner.CommandSender(
+                    interface=args.interface,
+                    channel=args.channel,
+                    bitrate=args.bitrate,
+                    period_s=args.period_ms / 1000.0,
+                    initial_state=runner.ControlState(body=body_cmd, steering=steering_cmd, io=io_cmd),
+                    startup_unlock_cycles=args.startup_unlock_cycles,
+                )
+                sender.start()
+                sender.request_unlock()
+                self.sender = sender
+
+            min_interval = 0.0 if args.max_fps <= 0 else 1.0 / float(args.max_fps)
+            next_deadline = 0.0
+            last_loop_done = 0.0
+            smoothed_wz = 0.0
+            filtered_offset_norm = 0.0
+            filtered_heading_deg = 0.0
+            lost_frames = 0
+
+            while not self.stop_event.is_set():
+                if min_interval > 0.0:
+                    now = time.perf_counter()
+                    if next_deadline == 0.0:
+                        next_deadline = now
+                    wait_s = next_deadline - now
+                    if wait_s > 0.0:
+                        time.sleep(wait_s)
+                    next_deadline += min_interval
+
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    raise RuntimeError("camera stream ended or read failed")
+                frame = runner.flip_frame(frame, args.flip)
+
+                start_tick = time.perf_counter()
+                assert self.pipeline is not None
+                result = self.pipeline.process(frame)
+                mask = runner.build_mask(result)
+                centerline = runner.find_centerline_bottom_roi(mask, bottom_ratio=args.bottom_ratio)
+                process_done = time.perf_counter()
+
+                if last_loop_done > 0.0:
+                    infer_fps = 1.0 / max(1e-6, process_done - last_loop_done)
+                else:
+                    infer_fps = 1.0 / max(1e-6, process_done - start_tick)
+                if args.max_fps > 0:
+                    infer_fps = min(infer_fps, float(args.max_fps))
+
+                _, width = mask.shape[:2]
+                offset_px = 0.0
+                offset_norm = 0.0
+                heading_deg = 0.0
+
+                if centerline.found and centerline.bottom is not None:
+                    lost_frames = 0
+                    offset_px = float(centerline.bottom[0] - (width * 0.5))
+                    offset_norm = offset_px / max(1.0, width * 0.5)
+                    heading_deg = runner.compute_heading_deg(centerline)
+                    filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
+                    filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
+                    target_vx = self.current_cruise_vx()
+                    body_cmd, smoothed_wz = runner.compute_track_command(
+                        offset_norm=filtered_offset_norm,
+                        heading_deg=filtered_heading_deg,
+                        cruise_vx=target_vx,
+                        smoothed_wz=smoothed_wz,
+                        args=args,
+                    )
+                else:
+                    lost_frames += 1
+                    smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
+                    filtered_offset_norm = runner.smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
+                    filtered_heading_deg = runner.smooth_value(filtered_heading_deg, 0.0, min(args.heading_filter_alpha, 0.18))
+                    if lost_frames >= args.lost_stop_frames:
+                        body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
+                    else:
+                        body_cmd = runner.compute_search_command(
+                            cruise_vx=target_vx,
+                            smoothed_wz=smoothed_wz,
+                            args=args,
+                        )
+
+                if sender is not None:
+                    sender.update(body_cmd, steering_cmd, io_cmd)
+                    feedback = sender.feedback_snapshot()
+                else:
+                    feedback = {}
+
+                overlay = runner.make_overlay(
+                    frame=frame,
+                    mask=mask,
+                    centerline=centerline,
+                    offset_px=offset_px,
+                    offset_norm=offset_norm,
+                    heading_deg=heading_deg,
+                    body_cmd=body_cmd,
+                    found=centerline.found,
+                    infer_fps=infer_fps,
+                )
+                preview = self.prepare_preview(
+                    overlay,
+                    target_width=self.video_target_width,
+                    target_height=self.video_target_height,
+                )
+
+                ok, encoded = cv2.imencode(".png", preview)
+                if not ok:
+                    raise RuntimeError("failed to encode GUI frame")
+                frame_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+
+                with self.latest_lock:
+                    ctrl_fb = feedback.get("ctrl_fb", {})
+                    io_fb = feedback.get("io_fb", {})
+                    runtime_fb = feedback.get("_runtime", {})
+                    self.last_frame_b64 = frame_b64
+                    self.latest_status = {
+                        "state": "TRACK" if centerline.found else "LOST",
+                        "backend": self.backend,
+                        "fps": f"{infer_fps:.1f}",
+                        "offset_px": f"{offset_px:+.1f}",
+                        "offset_norm": f"{offset_norm:+.3f}",
+                        "heading_deg": f"{heading_deg:+.2f}",
+                        "cmd_vx": f"{body_cmd.vx:+.3f}",
+                        "cmd_wz": f"{body_cmd.wz:+.2f}",
+                        "sent_vx": f"{float(runtime_fb.get('sent_body_vx', 0.0)):+.3f}",
+                        "sent_wz": f"{float(runtime_fb.get('sent_body_wz', 0.0)):+.2f}",
+                        "fb_gear": str(ctrl_fb.get("gear", "-")),
+                        "fb_vx": str(ctrl_fb.get("vx_mps", "-")),
+                        "fb_wz": str(ctrl_fb.get("wz_dps", "-")),
+                        "fb_unlock": str(io_fb.get("unlock_ok", "-")),
+                        "waiting_unlock": str(runtime_fb.get("waiting_unlock", "-")),
+                        "fb_estop": str(io_fb.get("estop", "-")),
+                        "fb_remote": str(io_fb.get("remote_control", "-")),
+                        "lost_frames": str(lost_frames),
+                    }
+                last_loop_done = time.perf_counter()
+                if min_interval > 0.0:
+                    now = time.perf_counter()
+                    if now - next_deadline > min_interval:
+                        next_deadline = now
+        except BaseException as exc:  # noqa: BLE001
+            self.worker_error = str(exc)
+        finally:
+            if capture is not None:
+                capture.release()
+            self.capture = None
+            if sender is not None:
+                try:
+                    sender.stop()
+                except Exception as exc:  # noqa: BLE001
+                    self.worker_error = str(exc)
+            self.sender = None
+            with self.latest_lock:
+                if self.latest_status.get("state") != "ERROR":
+                    self.latest_status["state"] = "STOPPED"
+            self.last_frame_b64 = None
+
+    def prepare_preview(self, frame: cv2.typing.MatLike, target_width: int, target_height: int) -> cv2.typing.MatLike:
+        h, w = frame.shape[:2]
+        scale = min(target_width / float(w), target_height / float(h))
+        scale = max(scale, 1e-6)
+        resized_w = max(1, int(w * scale))
+        resized_h = max(1, int(h * scale))
+        interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        return cv2.resize(frame, (resized_w, resized_h), interpolation=interpolation)
+
+    def refresh_ui(self) -> None:
+        if self.worker_error:
+            with self.latest_lock:
+                self.latest_status["state"] = "ERROR"
+            messagebox.showerror("Runtime Error", self.worker_error)
+            self.worker_error = None
+            self.stop_worker()
+
+        frame_b64_ros, status_ros, last_frame_ts = self.ros_bridge.snapshot()
+        use_ros_frame = self.runner_process is not None and self.runner_process.poll() is None
+        if use_ros_frame and frame_b64_ros is not None:
+            self.last_frame_b64 = frame_b64_ros
+        if use_ros_frame and status_ros:
+            with self.latest_lock:
+                self.latest_status.update(status_ros)
+        elif self.runner_process is not None and self.runner_process.poll() is not None:
+            with self.latest_lock:
+                self.latest_status["state"] = "STOPPED"
+
+        with self.latest_lock:
+            frame_b64 = self.last_frame_b64
+            status = dict(self.latest_status)
+
+        if frame_b64 is not None:
+            self.last_photo = tk.PhotoImage(data=frame_b64)
+            self.video_label.configure(image=self.last_photo, text="")
+        elif (self.runner_process is None or self.runner_process.poll() is not None) and (
+            self.worker is None or not self.worker.is_alive()
+        ):
+            self.video_label.configure(image="", text="Waiting to start video stream")
+
+        if (
+            use_ros_frame
+            and
+            frame_b64 is None
+            and not status_ros
+            and last_frame_ts > 0.0
+            and (time.monotonic() - last_frame_ts) > 3.0
+            and self.runner_process is not None
+        ):
+            status["state"] = "WAITING"
+
+        for key, label in self.info_labels.items():
+            label.configure(text=status.get(key, ""))
+
+        self.root.after(40, self.refresh_ui)
+
+    def on_close(self) -> None:
+        if self.closing:
+            pass
+        else:
+            self.closing = True
+        try:
+            self.persist_current_settings()
+        except Exception:
+            pass
+        self.stop_worker()
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        self._terminate_process(self.roscore_process)
+        self.roscore_process = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> int:
+    args = parse_args()
+    app = PlantRowGUI(args)
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+*.mp4
+.codex
+plant_row_gui_config.json

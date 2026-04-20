@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+
+import cv2
+import numpy as np
+
+
+ROOT = Path(__file__).resolve().parent
+LINE_ROOT = ROOT.parent / "line"
+CONTROL_ROOT = ROOT.parent / "control"
+for extra_path in (LINE_ROOT, CONTROL_ROOT):
+    extra = str(extra_path)
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+
+if TYPE_CHECKING:
+    from line_core.geometry import CenterlineResult
+    from line_core.pipeline import FrameResult, MaskPipeline
+    from fw_mini_controller import BodyCommand, FWMiniController, IOCommand, SteeringCommand
+
+
+CenterlineResult = Any
+FrameResult = Any
+MaskPipeline = Any
+BodyCommand = Any
+FWMiniController = Any
+IOCommand = Any
+SteeringCommand = Any
+draw_centerline = None
+find_centerline_bottom_roi = None
+auto_park = None
+
+
+def ensure_ros_python_available() -> None:
+    ros_dist_path = Path("/opt/ros/noetic/lib/python3/dist-packages")
+    system_dist_path = Path("/usr/lib/python3/dist-packages")
+    conda_rknn_path = Path("/opt/miniconda3/envs/py310/lib/python3.10/site-packages")
+    for path in (ros_dist_path, system_dist_path, conda_rknn_path):
+        text = str(path)
+        if path.exists() and text not in sys.path:
+            sys.path.append(text)
+
+
+def load_runtime_dependencies() -> None:
+    global BodyCommand
+    global FWMiniController
+    global IOCommand
+    global MaskPipeline
+    global SteeringCommand
+    global auto_park
+    global draw_centerline
+    global find_centerline_bottom_roi
+
+    from line_core.geometry import draw_centerline as draw_centerline_impl
+    from line_core.geometry import find_centerline_bottom_roi as find_centerline_bottom_roi_impl
+    from line_core.pipeline import MaskPipeline as mask_pipeline_impl
+    from fw_mini_controller import BodyCommand as body_command_impl
+    from fw_mini_controller import FWMiniController as fw_mini_controller_impl
+    from fw_mini_controller import IOCommand as io_command_impl
+    from fw_mini_controller import SteeringCommand as steering_command_impl
+    from fw_mini_controller import auto_park as auto_park_impl
+
+    BodyCommand = body_command_impl
+    FWMiniController = fw_mini_controller_impl
+    IOCommand = io_command_impl
+    MaskPipeline = mask_pipeline_impl
+    SteeringCommand = steering_command_impl
+    auto_park = auto_park_impl
+    draw_centerline = draw_centerline_impl
+    find_centerline_bottom_roi = find_centerline_bottom_roi_impl
+
+
+@dataclass
+class ControlState:
+    body: BodyCommand
+    steering: SteeringCommand
+    io: IOCommand
+    sequence: int = 0
+
+
+class RosPublisherBridge:
+    def __init__(self, image_topic: str, status_topic: str) -> None:
+        ensure_ros_python_available()
+        try:
+            import rosgraph.roslogging  # type: ignore
+            import rospy  # type: ignore
+            from sensor_msgs.msg import CompressedImage  # type: ignore
+            from std_msgs.msg import String  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("ROS publish mode requires rospy, sensor_msgs, and std_msgs") from exc
+
+        for name, level in (
+            ("CRITICAL", logging.CRITICAL),
+            ("ERROR", logging.ERROR),
+            ("WARNING", logging.WARNING),
+            ("WARN", logging.WARNING),
+            ("INFO", logging.INFO),
+            ("DEBUG", logging.DEBUG),
+            ("NOTSET", logging.NOTSET),
+        ):
+            logging._nameToLevel.setdefault(name, level)
+            logging._levelToName.setdefault(level, name)
+
+        original_configure_logging = rosgraph.roslogging.configure_logging
+
+        def safe_configure_logging(*args: Any, **kwargs: Any) -> str:
+            try:
+                return original_configure_logging(*args, **kwargs)
+            except Exception:
+                ros_home = Path(os.environ.get("ROS_HOME", "/tmp/linerun_ros_home"))
+                log_dir = ros_home / "log"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                logging.basicConfig(level=logging.INFO)
+                return str(log_dir / "rospy.log")
+
+        rosgraph.roslogging.configure_logging = safe_configure_logging
+        self._rospy = rospy
+        self._compressed_image_type = CompressedImage
+        self._string_type = String
+        if not rospy.core.is_initialized():
+            rospy.init_node("plant_row_runner", anonymous=True, disable_signals=True)
+        self._image_pub = rospy.Publisher(image_topic, CompressedImage, queue_size=1)
+        self._status_pub = rospy.Publisher(status_topic, String, queue_size=5)
+
+    def publish(self, image_png: bytes, status: dict[str, Any]) -> None:
+        image_msg = self._compressed_image_type()
+        image_msg.header.stamp = self._rospy.Time.now()
+        image_msg.format = "png"
+        image_msg.data = image_png
+        self._image_pub.publish(image_msg)
+        self._status_pub.publish(self._string_type(data=json.dumps(status, ensure_ascii=True)))
+
+
+class CommandSender:
+    def __init__(
+        self,
+        interface: str,
+        channel: str,
+        bitrate: int,
+        period_s: float,
+        initial_state: ControlState,
+        startup_unlock_cycles: int = 0,
+    ) -> None:
+        self.interface = interface
+        self.channel = channel
+        self.bitrate = int(bitrate)
+        self.period_s = float(period_s)
+        self.startup_unlock_cycles = max(0, int(startup_unlock_cycles))
+        self._unlock_pending = 0
+        self._state = initial_state
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._controller: FWMiniController | None = None
+        self._error: BaseException | None = None
+        self._feedback: dict[str, Any] = {}
+        self._unlock_sequence: list[bool] = []
+        self._unlock_confirmed_until = 0.0
+        self._motion_unlocked_session = False
+        self._unlock_request_active = False
+        self._motion_unlock_armed = True
+        self._runtime_state: dict[str, Any] = {
+            "waiting_unlock": False,
+            "motion_active": False,
+            "effective_unlock_ok": False,
+            "sent_body_vx": 0.0,
+            "sent_body_vy": 0.0,
+            "sent_body_wz": 0.0,
+            "unlock_now": False,
+        }
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="fwmini-can-sender", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        if self._error is not None:
+            raise RuntimeError(f"failed to start CAN sender: {self._error}") from self._error
+
+    def update(self, body: BodyCommand, steering: SteeringCommand, io: IOCommand) -> None:
+        with self._lock:
+            self._state = ControlState(body=body, steering=steering, io=io, sequence=self._state.sequence + 1)
+
+    def request_unlock(self, cycles: int = 8) -> None:
+        with self._lock:
+            self._unlock_pending = max(self._unlock_pending, int(cycles))
+
+    def feedback_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            snapshot = dict(self._feedback)
+            snapshot["_runtime"] = dict(self._runtime_state)
+            return snapshot
+
+    def _queue_unlock_sequence(self, repeat: int = 1) -> None:
+        sequence = [True, True, False, False] * max(1, int(repeat))
+        if not self._unlock_sequence:
+            self._unlock_sequence = sequence.copy()
+        else:
+            self._unlock_sequence.extend(sequence)
+
+    def _run(self) -> None:
+        try:
+            controller = FWMiniController(self.interface, self.channel, self.bitrate)
+            self._controller = controller
+            self._ready.set()
+            next_tick = time.monotonic()
+            while not self._stop.is_set():
+                with self._lock:
+                    state = self._state
+                    if self._unlock_pending > 0:
+                        self._queue_unlock_sequence(max(1, self._unlock_pending // 4))
+                        self._unlock_pending = 0
+
+                io_feedback = self._feedback.get("io_fb", {})
+                reported_unlock_ok = bool(io_feedback.get("unlock_ok", False))
+                now = time.monotonic()
+                if reported_unlock_ok:
+                    self._unlock_confirmed_until = now + 2.0
+                    self._motion_unlocked_session = True
+                    self._unlock_request_active = False
+                effective_unlock_ok = (
+                    self._motion_unlocked_session
+                    or reported_unlock_ok
+                    or now < self._unlock_confirmed_until
+                )
+                motion_active = state.body.gear not in {"park", "neutral"} and any(
+                    abs(value) > 1e-6 for value in (state.body.vx, state.body.vy, state.body.wz)
+                )
+                waiting_unlock = motion_active and not effective_unlock_ok
+                if motion_active and self._motion_unlock_armed:
+                    self._unlock_request_active = True
+                    self._queue_unlock_sequence()
+                    self._motion_unlock_armed = False
+                elif self._unlock_request_active and not effective_unlock_ok and not self._unlock_sequence:
+                    self._queue_unlock_sequence()
+                elif not motion_active:
+                    self._motion_unlock_armed = True
+
+                if waiting_unlock:
+                    body_cmd = BodyCommand(gear=state.body.gear, vx=0.0, wz=0.0, vy=0.0)
+                else:
+                    body_cmd = state.body
+
+                if body_cmd.gear != "crab":
+                    controller.send_body(body_cmd)
+                if state.steering.gear != "4t4d":
+                    controller.send_steering(state.steering)
+
+                io_cmd = state.io
+                unlock_now = self._unlock_sequence.pop(0) if self._unlock_sequence else False
+                if motion_active and body_cmd.gear in {"4t4d", "crab"}:
+                    unlock_now = True
+                if unlock_now:
+                    io_cmd = IOCommand(
+                        light_mode=state.io.light_mode,
+                        unlock=True,
+                        low_beam=state.io.low_beam,
+                        turn=state.io.turn,
+                        brake=state.io.brake,
+                    )
+                if io_cmd.active() or unlock_now or bool(self._unlock_sequence):
+                    controller.send_io(io_cmd)
+
+                with self._lock:
+                    self._runtime_state = {
+                        "waiting_unlock": waiting_unlock,
+                        "motion_active": motion_active,
+                        "effective_unlock_ok": effective_unlock_ok,
+                        "sent_body_vx": body_cmd.vx,
+                        "sent_body_vy": body_cmd.vy,
+                        "sent_body_wz": body_cmd.wz,
+                        "unlock_now": unlock_now,
+                    }
+
+                msgs = controller.poll(limit=10)
+                if msgs:
+                    with self._lock:
+                        for msg in msgs:
+                            self._feedback[msg["name"]] = msg["data"]
+                next_tick += self.period_s
+                sleep_s = next_tick - time.monotonic()
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+                else:
+                    next_tick = time.monotonic()
+        except BaseException as exc:  # noqa: BLE001
+            self._error = exc
+            self._ready.set()
+        finally:
+            controller = self._controller
+            if controller is not None:
+                try:
+                    auto_park(controller, self.period_s)
+                finally:
+                    controller.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if self._error is not None:
+            raise RuntimeError(f"CAN sender stopped with error: {self._error}") from self._error
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="实时植株间直线行走：视觉中线 + FW-mini CAN 控制")
+    parser.add_argument("--model", required=True, help="line 工程使用的 .onnx 或 .rknn 模型")
+    parser.add_argument("--require-npu", action="store_true", help="强制要求使用 RKNN/NPU；若模型不是 .rknn 则直接报错退出")
+    parser.add_argument("--source", default="/dev/video0", help="相机编号、/dev/videoX 或视频文件")
+    parser.add_argument("--classes", type=int, required=True, help="分割类别数")
+    parser.add_argument("--target-class", type=int, default=0, help="目标通道类别 id")
+    parser.add_argument("--conf-thres", type=float, default=0.25)
+    parser.add_argument("--iou-thres", type=float, default=0.45)
+    parser.add_argument("--mask-thres", type=float, default=0.5)
+    parser.add_argument("--center-width-ratio", type=float, default=1.0, help="只跑图像中心区域，减轻算力压力")
+    parser.add_argument("--bottom-ratio", type=float, default=0.6, help="中线拟合只看底部多少比例")
+    parser.add_argument("--max-fps", type=float, default=8.0, help="视觉处理最大帧率")
+    parser.add_argument("--cv-threads", type=int, default=1)
+    parser.add_argument("--npu-cores", default="0_1_2", choices=["auto", "0", "1", "2", "0_1", "1_2", "0_1_2"])
+    parser.add_argument("--camera-width", type=int, default=1280)
+    parser.add_argument("--camera-height", type=int, default=720)
+    parser.add_argument("--camera-fps", type=int, default=30)
+    parser.add_argument("--camera-fourcc", default="MJPG", help="常见可选 MJPG / YUYV")
+    parser.add_argument("--flip", choices=["none", "horizontal", "vertical", "both"], default="none")
+    parser.add_argument("--show", action="store_true", help="显示可视化窗口")
+    parser.add_argument("--save", default="", help="可选：保存叠加视频")
+    parser.add_argument("--period-ms", type=int, default=20, help="底盘发包周期，推荐 10-50ms")
+    parser.add_argument("--interface", default="socketcan")
+    parser.add_argument("--channel", default="can0")
+    parser.add_argument("--bitrate", type=int, default=500000)
+    parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
+    parser.add_argument("--cruise-vx", type=float, default=0.20, help="直行巡航速度 m/s")
+    parser.add_argument("--max-vx", type=float, default=0.35)
+    parser.add_argument("--max-wz", type=float, default=20.0, help="最大角速度 deg/s")
+    parser.add_argument("--steer-sign", type=float, default=-1.0, help="转向符号，默认适配 a=左转、d=右转")
+    parser.add_argument("--kp-offset", type=float, default=24.0, help="横向偏差比例增益")
+    parser.add_argument("--kp-heading", type=float, default=0.22, help="朝向偏差比例增益")
+    parser.add_argument("--heading-deadband-deg", type=float, default=4.0, help="朝向误差小于该角度时不参与转向")
+    parser.add_argument("--max-offset-norm", type=float, default=0.10, help="横向偏差超过该比例时强制回中")
+    parser.add_argument("--low-pass", type=float, default=0.35, help="0-1，越大越跟手，越小越平滑")
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.28, help="横向偏差滤波，越小越稳")
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.22, help="朝向偏差滤波，越小越稳")
+    parser.add_argument("--lost-stop-frames", type=int, default=4, help="连续多少帧丢线后停车")
+    parser.add_argument("--startup-unlock-cycles", type=int, default=8, help="上电时发送若干次 unlock")
+    parser.add_argument("--low-beam", action="store_true", help="运行时打开近光灯")
+    parser.add_argument("--no-control", action="store_true", help="Run vision only without sending vehicle control")
+    parser.add_argument("--ros-publish", action="store_true", help="Publish preview and status through ROS topics")
+    parser.add_argument("--ros-image-topic", default="/linerun/preview/compressed", help="ROS compressed image topic")
+    parser.add_argument("--ros-status-topic", default="/linerun/status", help="ROS status json topic")
+    parser.add_argument("--ros-preview-width", type=int, default=960, help="Published preview width")
+    parser.add_argument("--ros-preview-height", type=int, default=540, help="Published preview height")
+    parser.add_argument("--debug", action="store_true")
+    return parser.parse_args()
+
+
+def open_capture(args: argparse.Namespace) -> cv2.VideoCapture:
+    source = args.source
+    if source.isdigit():
+        capture = cv2.VideoCapture(int(source))
+    elif source.startswith("/dev/video"):
+        capture = cv2.VideoCapture(source, cv2.CAP_V4L2)
+    else:
+        capture = cv2.VideoCapture(source)
+
+    if not capture.isOpened():
+        raise RuntimeError(f"failed to open source: {source}")
+
+    if source.isdigit() or source.startswith("/dev/video"):
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, float(args.camera_width))
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(args.camera_height))
+        capture.set(cv2.CAP_PROP_FPS, float(args.camera_fps))
+        if len(args.camera_fourcc) == 4:
+            capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*args.camera_fourcc))
+        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return capture
+
+
+def flip_frame(frame: np.ndarray, mode: str) -> np.ndarray:
+    if mode == "horizontal":
+        return cv2.flip(frame, 1)
+    if mode == "vertical":
+        return cv2.flip(frame, 0)
+    if mode == "both":
+        return cv2.flip(frame, -1)
+    return frame
+
+
+def build_mask(result: FrameResult) -> np.ndarray:
+    height, width = result.frame_shape
+    mask = np.zeros((height, width), dtype=np.uint8)
+    for lane_mask, lane_box in result.masks_with_boxes:
+        if lane_mask.size == 0 or lane_box.size != 4:
+            continue
+        x1, y1, x2, y2 = lane_box.astype(int).tolist()
+        x1 = max(0, min(width, x1))
+        x2 = max(0, min(width, x2))
+        y1 = max(0, min(height, y1))
+        y2 = max(0, min(height, y2))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        lane_mask_u8 = np.where(lane_mask > 0, 255, 0).astype(np.uint8, copy=False)
+        roi = mask[y1:y2, x1:x2]
+        np.maximum(roi, lane_mask_u8, out=roi)
+    return mask
+
+
+def compute_heading_deg(centerline: CenterlineResult) -> float:
+    if not centerline.found or centerline.top is None or centerline.bottom is None:
+        return 0.0
+    dx = float(centerline.bottom[0] - centerline.top[0])
+    dy = float(centerline.bottom[1] - centerline.top[1])
+    if abs(dy) < 1e-6:
+        return 0.0
+    return math.degrees(math.atan2(dx, dy))
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def smooth_value(previous: float, current: float, alpha: float) -> float:
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    return (1.0 - alpha) * previous + alpha * current
+
+
+def slew_limit(target: float, previous: float, max_step: float) -> float:
+    if max_step <= 0.0:
+        return target
+    return clamp(target, previous - max_step, previous + max_step)
+
+
+def compute_track_command(
+    offset_norm: float,
+    heading_deg: float,
+    cruise_vx: float,
+    smoothed_wz: float,
+    args: argparse.Namespace,
+) -> tuple[BodyCommand, float]:
+    offset_abs = abs(offset_norm)
+    recenter_mode = offset_abs > float(args.max_offset_norm)
+    heading_for_control = 0.0 if abs(heading_deg) < float(args.heading_deadband_deg) else heading_deg
+    heading_abs = abs(heading_for_control)
+    previous_sign = 1.0 if smoothed_wz >= 0.0 else -1.0
+
+    # Small centerline jitter near the center should not trigger visible steering.
+    if offset_abs < 0.035 and heading_abs < 3.0 and not recenter_mode:
+        raw_wz = 0.0
+    elif recenter_mode:
+        raw_wz = args.steer_sign * (
+            (args.kp_offset * 1.35) * offset_norm + (args.kp_heading * 0.5) * heading_for_control
+        )
+    else:
+        raw_wz = args.steer_sign * (
+            args.kp_offset * offset_norm + args.kp_heading * heading_for_control
+        )
+
+    # If the detected centerline suddenly looks far away, do not snap into a large
+    # correction. Keep following the previous gentle arc and search for the next
+    # stable centerline instead of trying to pivot toward the current noisy target.
+    searching_forward = offset_abs > 0.24 or heading_abs > 16.0
+    if searching_forward:
+        if abs(smoothed_wz) < 0.2:
+            raw_wz = 0.0
+        else:
+            raw_wz = previous_sign * min(abs(smoothed_wz), 1.2)
+
+    # In plant rows we never want an in-place turning feel. Keep yaw corrections
+    # small and continuous so the chassis only makes gentle steering adjustments.
+    turn_limit = min(float(args.max_wz), 2.2 + 2.6 * min(offset_abs, 0.22))
+    if recenter_mode:
+        turn_limit = max(turn_limit, min(float(args.max_wz), 3.2))
+    if searching_forward:
+        turn_limit = min(turn_limit, 1.4)
+    target_wz = clamp(raw_wz, -turn_limit, turn_limit)
+    limited_wz = slew_limit(target_wz, smoothed_wz, max_step=0.45)
+    smoothed_wz = smooth_value(smoothed_wz, limited_wz, min(float(args.low_pass), 0.18))
+
+    speed_scale = 1.0
+    if offset_abs > 0.10 or heading_abs > 8.0:
+        speed_scale = 0.75
+    if offset_abs > 0.18 or heading_abs > 14.0:
+        speed_scale = 0.55
+    if offset_abs > 0.28 or heading_abs > 20.0:
+        speed_scale = 0.45
+    if recenter_mode:
+        speed_scale = min(speed_scale, 0.65)
+    if searching_forward:
+        speed_scale = max(speed_scale, 0.6)
+
+    vx_target = abs(cruise_vx) * speed_scale
+    min_track_vx = min(abs(cruise_vx), max(0.08, abs(cruise_vx) * 0.45))
+    vx_mag = max(vx_target, min_track_vx)
+    vx = math.copysign(clamp(vx_mag, 0.0, args.max_vx), cruise_vx if abs(cruise_vx) > 1e-6 else 1.0)
+
+    # If we're already moving quite slowly, shrink yaw even more so we still arc
+    # gently instead of appearing to pivot in place.
+    if abs(vx) < 0.12:
+        smoothed_wz = clamp(smoothed_wz, -2.0, 2.0)
+
+    body_cmd = BodyCommand(
+        gear=args.gear,
+        vx=vx,
+        wz=clamp(smoothed_wz, -turn_limit, turn_limit),
+        vy=0.0,
+    )
+    return body_cmd, smoothed_wz
+
+
+def compute_search_command(
+    cruise_vx: float,
+    smoothed_wz: float,
+    args: argparse.Namespace,
+) -> BodyCommand:
+    # When the centerline briefly disappears, keep moving forward gently in the
+    # previous direction so we can reacquire the next stable line instead of
+    # stopping in place.
+    search_vx_mag = min(abs(cruise_vx), max(0.08, abs(cruise_vx) * 0.60))
+    vx = math.copysign(
+        clamp(search_vx_mag, 0.0, args.max_vx),
+        cruise_vx if abs(cruise_vx) > 1e-6 else 1.0,
+    )
+    wz = clamp(smoothed_wz, -1.2, 1.2)
+    if abs(wz) < 0.15:
+        wz = 0.0
+    return BodyCommand(
+        gear=args.gear,
+        vx=vx,
+        wz=wz,
+        vy=0.0,
+    )
+
+
+def draw_vehicle_direction_line(frame: np.ndarray) -> np.ndarray:
+    h, w = frame.shape[:2]
+    cx = w // 2
+    start = (cx, h - 1)
+    end = (cx, max(0, int(h * 0.18)))
+    cv2.line(frame, start, end, (255, 255, 0), 2, cv2.LINE_AA)
+    cv2.circle(frame, start, 4, (255, 255, 0), -1, cv2.LINE_AA)
+    return frame
+
+
+def draw_extended_centerline(frame: np.ndarray, centerline: CenterlineResult) -> np.ndarray:
+    if not centerline.found or centerline.top is None or centerline.bottom is None:
+        return frame
+
+    h, w = frame.shape[:2]
+    x1, y1 = centerline.top
+    x2, y2 = centerline.bottom
+
+    if x1 == x2:
+        cv2.line(frame, (x1, 0), (x2, h - 1), (0, 0, 255), 3, cv2.LINE_AA)
+        return frame
+
+    dx = float(x2 - x1)
+    dy = float(y2 - y1)
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return frame
+
+    intersections: list[tuple[int, int]] = []
+
+    def add_point(x: float, y: float) -> None:
+        xi = int(round(x))
+        yi = int(round(y))
+        if 0 <= xi < w and 0 <= yi < h:
+            point = (xi, yi)
+            if point not in intersections:
+                intersections.append(point)
+
+    for y in (0.0, float(h - 1)):
+        if abs(dy) > 1e-6:
+            t = (y - y1) / dy
+            add_point(x1 + t * dx, y)
+    for x in (0.0, float(w - 1)):
+        if abs(dx) > 1e-6:
+            t = (x - x1) / dx
+            add_point(x, y1 + t * dy)
+
+    if len(intersections) >= 2:
+        cv2.line(frame, intersections[0], intersections[1], (0, 0, 255), 3, cv2.LINE_AA)
+    return frame
+
+
+def make_overlay(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    centerline: CenterlineResult,
+    offset_px: float,
+    offset_norm: float,
+    heading_deg: float,
+    body_cmd: BodyCommand,
+    found: bool,
+    infer_fps: float,
+) -> np.ndarray:
+    overlay = frame.copy()
+    overlay = draw_extended_centerline(overlay, centerline)
+    overlay = draw_vehicle_direction_line(overlay)
+
+    h, w = overlay.shape[:2]
+    cv2.line(overlay, (0, h - 1), (w - 1, h - 1), (64, 64, 64), 1, cv2.LINE_AA)
+
+    status = "TRACK" if found else "LOST"
+    status_color = (0, 255, 0) if found else (0, 0, 255)
+    cv2.putText(
+        overlay,
+        status,
+        (18, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.1,
+        status_color,
+        3,
+        cv2.LINE_AA,
+    )
+    return overlay
+
+
+def create_writer(path_text: str, frame_size: tuple[int, int], fps: float) -> cv2.VideoWriter | None:
+    if not path_text:
+        return None
+    path = Path(path_text)
+    if path.parent and not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    width, height = frame_size
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    if not writer.isOpened():
+        raise RuntimeError(f"failed to open writer: {path}")
+    return writer
+
+
+def prepare_publish_preview(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    target_width = max(1, int(width))
+    target_height = max(1, int(height))
+    h, w = frame.shape[:2]
+    scale = min(target_width / float(w), target_height / float(h))
+    scale = max(scale, 1e-6)
+    resized_w = max(1, int(w * scale))
+    resized_h = max(1, int(h * scale))
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    return cv2.resize(frame, (resized_w, resized_h), interpolation=interpolation)
+
+
+def run_with_args(args: argparse.Namespace) -> int:
+    if not 10 <= args.period_ms <= 50:
+        raise SystemExit("error: period-ms must stay within 10-50 ms")
+    if args.require_npu and Path(args.model).suffix.lower() != ".rknn":
+        raise SystemExit("error: --require-npu 已开启，--model 必须是 .rknn 模型，.onnx 会走 CPU")
+    # Make ROS/system packages and py310 RKNN packages visible before importing
+    # line_core, otherwise yolo_seg_onnx may cache RKNNLite=None at import time.
+    ensure_ros_python_available()
+    load_runtime_dependencies()
+
+    cv2.setNumThreads(max(1, int(args.cv_threads)))
+    cv2.setUseOptimized(True)
+
+    pipeline = MaskPipeline(
+        model_path=args.model,
+        num_classes=args.classes,
+        target_class=args.target_class,
+        conf_thres=args.conf_thres,
+        iou_thres=args.iou_thres,
+        mask_thres=args.mask_thres,
+        npu_cores=args.npu_cores,
+        center_width_ratio=args.center_width_ratio,
+        debug=args.debug,
+    )
+    backend = getattr(pipeline.model, "backend", "unknown")
+    if args.require_npu and backend != "rknn":
+        raise SystemExit(f"error: require NPU but backend={backend}")
+    print(f"[runner] inference_backend={backend} model={args.model}", flush=True)
+
+    capture = open_capture(args)
+    writer: cv2.VideoWriter | None = None
+    body_cmd = BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
+    steering_cmd = SteeringCommand(gear=args.gear, speed=0.0, angle=0.0)
+    io_cmd = IOCommand(light_mode="free" if args.low_beam else "auto", low_beam=bool(args.low_beam))
+    sender: CommandSender | None = None
+    if not args.no_control:
+        sender = CommandSender(
+            interface=args.interface,
+            channel=args.channel,
+            bitrate=args.bitrate,
+            period_s=args.period_ms / 1000.0,
+            initial_state=ControlState(body=body_cmd, steering=steering_cmd, io=io_cmd),
+            startup_unlock_cycles=args.startup_unlock_cycles,
+        )
+    ros_bridge: RosPublisherBridge | None = None
+    if getattr(args, "ros_publish", False):
+        ros_bridge = RosPublisherBridge(args.ros_image_topic, args.ros_status_topic)
+
+    last_loop_done = 0.0
+    next_deadline = 0.0
+    min_interval = 0.0 if args.max_fps <= 0 else 1.0 / float(args.max_fps)
+    smoothed_wz = 0.0
+    filtered_offset_norm = 0.0
+    filtered_heading_deg = 0.0
+    lost_frames = 0
+
+    try:
+        if sender is not None:
+            sender.start()
+            sender.request_unlock()
+        if args.show:
+            cv2.namedWindow("plant_row_runner", cv2.WINDOW_NORMAL)
+            cv2.resizeWindow("plant_row_runner", max(640, args.camera_width), max(360, args.camera_height))
+
+        while True:
+            if min_interval > 0.0:
+                now = time.perf_counter()
+                if next_deadline == 0.0:
+                    next_deadline = now
+                wait_s = next_deadline - now
+                if wait_s > 0.0:
+                    time.sleep(wait_s)
+                next_deadline += min_interval
+
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                raise RuntimeError("camera stream ended or read failed")
+            frame = flip_frame(frame, args.flip)
+
+            start_tick = time.perf_counter()
+            result = pipeline.process(frame)
+            mask = build_mask(result)
+            centerline = find_centerline_bottom_roi(mask, bottom_ratio=args.bottom_ratio)
+            process_done = time.perf_counter()
+
+            if last_loop_done > 0.0:
+                infer_fps = 1.0 / max(1e-6, process_done - last_loop_done)
+            else:
+                infer_fps = 1.0 / max(1e-6, process_done - start_tick)
+            if args.max_fps > 0:
+                infer_fps = min(infer_fps, float(args.max_fps))
+
+            height, width = mask.shape[:2]
+            offset_px = 0.0
+            offset_norm = 0.0
+            heading_deg = 0.0
+
+            if centerline.found and centerline.bottom is not None:
+                lost_frames = 0
+                offset_px = float(centerline.bottom[0] - (width * 0.5))
+                offset_norm = offset_px / max(1.0, width * 0.5)
+                heading_deg = compute_heading_deg(centerline)
+                filtered_offset_norm = smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
+                filtered_heading_deg = smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
+                body_cmd, smoothed_wz = compute_track_command(
+                    offset_norm=filtered_offset_norm,
+                    heading_deg=filtered_heading_deg,
+                    cruise_vx=args.cruise_vx,
+                    smoothed_wz=smoothed_wz,
+                    args=args,
+                )
+            else:
+                lost_frames += 1
+                smoothed_wz = smooth_value(smoothed_wz, 0.0, args.low_pass)
+                filtered_offset_norm = smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
+                filtered_heading_deg = smooth_value(filtered_heading_deg, 0.0, min(args.heading_filter_alpha, 0.18))
+                if lost_frames >= args.lost_stop_frames:
+                    body_cmd = BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
+                else:
+                    body_cmd = compute_search_command(
+                        cruise_vx=args.cruise_vx,
+                        smoothed_wz=smoothed_wz,
+                        args=args,
+                    )
+
+            if sender is not None:
+                sender.update(body_cmd, steering_cmd, io_cmd)
+                feedback = sender.feedback_snapshot()
+            else:
+                feedback = {}
+
+            overlay = make_overlay(
+                frame=frame,
+                mask=mask,
+                centerline=centerline,
+                offset_px=offset_px,
+                offset_norm=offset_norm,
+                heading_deg=heading_deg,
+                body_cmd=body_cmd,
+                found=centerline.found,
+                infer_fps=infer_fps,
+            )
+
+            if ros_bridge is not None:
+                publish_preview = prepare_publish_preview(
+                    overlay,
+                    width=args.ros_preview_width,
+                    height=args.ros_preview_height,
+                )
+                ok_publish, encoded_publish = cv2.imencode(
+                    ".png",
+                    publish_preview,
+                    [cv2.IMWRITE_PNG_COMPRESSION, 1],
+                )
+                if ok_publish:
+                    ctrl_fb = feedback.get("ctrl_fb", {})
+                    io_fb = feedback.get("io_fb", {})
+                    runtime_fb = feedback.get("_runtime", {})
+                    ros_bridge.publish(
+                        encoded_publish.tobytes(),
+                        {
+                            "state": "TRACK" if centerline.found else "LOST",
+                            "backend": backend,
+                            "fps": f"{infer_fps:.1f}",
+                            "offset_px": f"{offset_px:+.1f}",
+                            "offset_norm": f"{offset_norm:+.3f}",
+                            "heading_deg": f"{heading_deg:+.2f}",
+                            "cmd_vx": f"{body_cmd.vx:+.3f}",
+                            "cmd_wz": f"{body_cmd.wz:+.2f}",
+                            "sent_vx": f"{float(runtime_fb.get('sent_body_vx', 0.0)):+.3f}",
+                            "sent_wz": f"{float(runtime_fb.get('sent_body_wz', 0.0)):+.2f}",
+                            "fb_gear": str(ctrl_fb.get("gear", "-")),
+                            "fb_vx": str(ctrl_fb.get("vx_mps", "-")),
+                            "fb_wz": str(ctrl_fb.get("wz_dps", "-")),
+                            "fb_unlock": str(io_fb.get("unlock_ok", "-")),
+                            "waiting_unlock": str(runtime_fb.get("waiting_unlock", "-")),
+                            "fb_estop": str(io_fb.get("estop", "-")),
+                            "fb_remote": str(io_fb.get("remote_control", "-")),
+                            "lost_frames": str(lost_frames),
+                        },
+                    )
+
+            if writer is None and args.save:
+                writer = create_writer(args.save, (overlay.shape[1], overlay.shape[0]), max(1.0, infer_fps))
+            if writer is not None:
+                writer.write(overlay)
+
+            if args.show:
+                cv2.imshow("plant_row_runner", overlay)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord("q")):
+                    break
+
+            if args.debug:
+                print(
+                    f"[runner] found={centerline.found} offset_px={offset_px:+.1f} "
+                    f"offset_norm={offset_norm:+.3f} heading_deg={heading_deg:+.2f} "
+                    f"vx={body_cmd.vx:+.3f} wz={body_cmd.wz:+.2f}",
+                    flush=True,
+                )
+            last_loop_done = time.perf_counter()
+            if min_interval > 0.0:
+                now = time.perf_counter()
+                if now - next_deadline > min_interval:
+                    next_deadline = now
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        capture.release()
+        if writer is not None:
+            writer.release()
+        if args.show:
+            cv2.destroyAllWindows()
+        if sender is not None:
+            sender.stop()
+    return 0
+
+
+def main() -> int:
+    return run_with_args(parse_args())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
