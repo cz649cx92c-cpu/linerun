@@ -22,6 +22,16 @@ import plant_row_runner as runner
 
 
 CONFIG_PATH = Path(__file__).resolve().with_name("plant_row_gui_config.json")
+RUNTIME_LOG = Path(__file__).resolve().with_name("linerun_runtime.log")
+
+
+def log_runtime(message: str) -> None:
+    try:
+        stamp = time.strftime("%H:%M:%S")
+        with RUNTIME_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+    except Exception:
+        pass
 
 
 def ensure_ros_python_available() -> None:
@@ -31,6 +41,41 @@ def ensure_ros_python_available() -> None:
         text = str(path)
         if path.exists() and text not in sys.path:
             sys.path.append(text)
+
+
+def configure_ros_logging_safely() -> None:
+    ensure_ros_python_available()
+    try:
+        import logging
+        import rosgraph.roslogging  # type: ignore
+    except ImportError:
+        return
+
+    for name, level in (
+        ("CRITICAL", logging.CRITICAL),
+        ("ERROR", logging.ERROR),
+        ("WARNING", logging.WARNING),
+        ("WARN", logging.WARNING),
+        ("INFO", logging.INFO),
+        ("DEBUG", logging.DEBUG),
+        ("NOTSET", logging.NOTSET),
+    ):
+        logging._nameToLevel.setdefault(name, level)
+        logging._levelToName.setdefault(level, name)
+
+    original_configure_logging = rosgraph.roslogging.configure_logging
+
+    def safe_configure_logging(*args, **kwargs):
+        try:
+            return original_configure_logging(*args, **kwargs)
+        except Exception:
+            ros_home = Path(os.environ.get("ROS_HOME", "/tmp/linerun_ros_home"))
+            log_dir = ros_home / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            logging.basicConfig(level=logging.INFO)
+            return str(log_dir / "rospy.log")
+
+    rosgraph.roslogging.configure_logging = safe_configure_logging
 
 
 def normalize_device_path(source: str) -> str:
@@ -155,32 +200,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
     parser.add_argument("--cruise-vx", type=float, default=0.20)
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=20.0)
+    parser.add_argument("--max-wz", type=float, default=12.0)
     parser.add_argument("--steer-sign", type=float, default=-1.0)
-    parser.add_argument("--kp-offset", type=float, default=24.0)
-    parser.add_argument("--kp-heading", type=float, default=0.22)
-    parser.add_argument("--heading-deadband-deg", type=float, default=4.0)
-    parser.add_argument("--max-offset-norm", type=float, default=0.10)
-    parser.add_argument("--low-pass", type=float, default=0.35)
-    parser.add_argument("--offset-filter-alpha", type=float, default=0.28)
-    parser.add_argument("--heading-filter-alpha", type=float, default=0.22)
-    parser.add_argument("--lost-stop-frames", type=int, default=4)
+    parser.add_argument("--kp-offset", type=float, default=30.0)
+    parser.add_argument("--kp-heading", type=float, default=0.28)
+    parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
+    parser.add_argument("--max-offset-norm", type=float, default=0.055)
+    parser.add_argument("--target-center-offset-px", type=float, default=0.0)
+    parser.add_argument("--low-pass", type=float, default=0.55)
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.42)
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.36)
+    parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32)
+    parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
+    parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--startup-unlock-cycles", type=int, default=8)
     parser.add_argument("--low-beam", action="store_true")
     parser.add_argument("--no-control", action="store_true", help="Show GUI only without sending vehicle control")
     parser.add_argument("--ros-image-topic", default="/linerun/preview/compressed")
     parser.add_argument("--ros-status-topic", default="/linerun/status")
+    parser.add_argument("--ros-cmd-vel-topic", default="/linerun/cmd_vel")
+    parser.add_argument("--ros-drive-mode-topic", default="/linerun/drive_mode")
+    parser.add_argument("--ros-chassis-status-topic", default="/linerun/chassis_status")
+    parser.add_argument("--topic-control", action="store_true", help="Use ROS cmd_vel + CAN bridge instead of local direct CAN")
     parser.add_argument("--ros-preview-width", type=int, default=960)
     parser.add_argument("--ros-preview-height", type=int, default=540)
+    parser.add_argument("--gui-preview-width", type=int, default=640)
+    parser.add_argument("--gui-preview-height", type=int, default=360)
+    parser.add_argument("--gui-max-fps", type=float, default=5.0)
     parser.add_argument("--window-width", type=int, default=1280)
     parser.add_argument("--debug", action="store_true")
     return parser.parse_args()
 
 
 class RosSubscriberBridge:
-    def __init__(self, image_topic: str, status_topic: str) -> None:
+    def __init__(self, image_topic: str, status_topic: str, chassis_status_topic: str = "/linerun/chassis_status") -> None:
         self.image_topic = image_topic
         self.status_topic = status_topic
+        self.chassis_status_topic = chassis_status_topic
         self._lock = threading.Lock()
         self._started = False
         self._last_frame_b64: str | None = None
@@ -191,6 +247,7 @@ class RosSubscriberBridge:
         if self._started:
             return
         ensure_ros_python_available()
+        configure_ros_logging_safely()
         try:
             import rospy  # type: ignore
             from sensor_msgs.msg import CompressedImage  # type: ignore
@@ -203,6 +260,7 @@ class RosSubscriberBridge:
             rospy.init_node("plant_row_gui", anonymous=True, disable_signals=True)
         rospy.Subscriber(self.image_topic, CompressedImage, self._on_image, queue_size=1)
         rospy.Subscriber(self.status_topic, String, self._on_status, queue_size=10)
+        rospy.Subscriber(self.chassis_status_topic, String, self._on_status, queue_size=10)
         self._started = True
 
     def _on_image(self, msg) -> None:
@@ -217,7 +275,7 @@ class RosSubscriberBridge:
         except Exception:
             payload = {"state": "ERROR", "backend": "invalid_status_json"}
         with self._lock:
-            self._last_status = {str(key): str(value) for key, value in payload.items()}
+            self._last_status.update({str(key): str(value) for key, value in payload.items()})
 
     def snapshot(self) -> tuple[str | None, dict[str, str], float]:
         with self._lock:
@@ -228,6 +286,35 @@ class RosSubscriberBridge:
             self._last_frame_b64 = None
             self._last_status = {}
             self._last_frame_ts = 0.0
+
+
+class RosDriveModePublisher:
+    def __init__(self, drive_mode_topic: str) -> None:
+        self.drive_mode_topic = drive_mode_topic
+        self._started = False
+        self._publisher = None
+
+    def start(self) -> None:
+        if self._started:
+            return
+        ensure_ros_python_available()
+        configure_ros_logging_safely()
+        try:
+            import rospy  # type: ignore
+            from std_msgs.msg import String  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("ROS drive mode publishing requires rospy and std_msgs") from exc
+        self._rospy = rospy
+        self._string_type = String
+        if not rospy.core.is_initialized():
+            rospy.init_node("plant_row_gui", anonymous=True, disable_signals=True)
+        self._publisher = rospy.Publisher(self.drive_mode_topic, String, queue_size=1, latch=True)
+        self._started = True
+
+    def publish(self, payload: dict[str, object]) -> None:
+        if not self._started or self._publisher is None:
+            return
+        self._publisher.publish(self._string_type(data=json.dumps(payload, ensure_ascii=True)))
 
 
 class PlantRowGUI:
@@ -260,9 +347,11 @@ class PlantRowGUI:
         self.pipeline = None
         self.backend = "pending"
         self.direction_mode = self.saved_config.get("direction", "forward")
-        self.ros_bridge = RosSubscriberBridge(args.ros_image_topic, args.ros_status_topic)
+        self.ros_bridge = RosSubscriberBridge(args.ros_image_topic, args.ros_status_topic, args.ros_chassis_status_topic)
+        self.mode_publisher = RosDriveModePublisher(args.ros_drive_mode_topic)
         self.roscore_process: subprocess.Popen | None = None
         self.runner_process: subprocess.Popen | None = None
+        self.bridge_process: subprocess.Popen | None = None
 
         self.capture: cv2.VideoCapture | None = None
         self.sender: runner.CommandSender | None = None
@@ -288,17 +377,26 @@ class PlantRowGUI:
             "cmd_wz": "0.00",
             "sent_vx": "0.000",
             "sent_wz": "0.00",
+            "summary": "b=- s=- sent=0 fb=0 unlock=-",
             "fb_gear": "-",
+            "fb_steer_gear": "-",
             "fb_vx": "-",
             "fb_wz": "-",
             "fb_unlock": "-",
+            "fb_charger": "-",
             "waiting_unlock": "-",
+            "gear_sync_wait": "-",
+            "gear_sync_count": "-",
             "fb_estop": "-",
             "fb_remote": "-",
+            "drive_enable": "-",
+            "cmd_age": "-",
+            "diag": "Ready",
             "lost_frames": "0",
         }
         self.latest_lock = threading.Lock()
         self.worker_error: str | None = None
+        self._last_drive_mode_publish_ts = 0.0
 
         self._build_layout()
         self.refresh_can_status()
@@ -351,7 +449,20 @@ class PlantRowGUI:
             env=ros_env,
             start_new_session=True,
         )
-        time.sleep(1.5)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            try:
+                ensure_ros_python_available()
+                configure_ros_logging_safely()
+                import rospy  # type: ignore
+
+                if not rospy.core.is_initialized():
+                    rospy.init_node("plant_row_gui_probe", anonymous=True, disable_signals=True)
+                rospy.get_master().getPid()
+                return
+            except Exception:
+                time.sleep(0.25)
+        raise RuntimeError("ROS master did not become ready in time")
 
     def ensure_pipeline_ready(self) -> None:
         if self.pipeline is not None:
@@ -442,6 +553,14 @@ class PlantRowGUI:
         saved_speed = self.saved_config.get("cruise_vx", f"{self.args.cruise_vx:.2f}")
         self.cruise_vx_var = tk.StringVar(value=str(saved_speed))
         self._add_labeled_entry(drive, "Speed", self.cruise_vx_var)
+        saved_offset = self.saved_config.get("target_center_offset_px", f"{self.args.target_center_offset_px:.0f}")
+        self.target_center_offset_var = tk.StringVar(value=str(saved_offset))
+        self._add_labeled_entry(drive, "Line offset px", self.target_center_offset_var)
+        offset_buttons = ttk.Frame(drive)
+        offset_buttons.pack(fill=tk.X, padx=8, pady=(0, 4))
+        ttk.Button(offset_buttons, text="Left -10", command=lambda: self.adjust_target_center_offset(-10.0)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(offset_buttons, text="Center", command=lambda: self.set_target_center_offset(0.0)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        ttk.Button(offset_buttons, text="Right +10", command=lambda: self.adjust_target_center_offset(10.0)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
         buttons_row = ttk.Frame(drive)
         buttons_row.pack(fill=tk.X, padx=8, pady=4)
         self.forward_button = ttk.Button(buttons_row, text="Forward", command=lambda: self.set_direction("forward"))
@@ -456,28 +575,32 @@ class PlantRowGUI:
         info.pack(fill=tk.X, pady=(0, 12))
 
         self.info_labels: dict[str, ttk.Label] = {}
+        diag_row = ttk.Frame(info)
+        diag_row.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(diag_row, text="Diag:", width=12).pack(side=tk.LEFT)
+        diag_label = ttk.Label(diag_row, text=self.latest_status["diag"])
+        diag_label.pack(side=tk.RIGHT)
+        self.info_labels["diag"] = diag_label
         for key, title in [
+            ("summary", "Summary"),
             ("state", "State"),
-            ("backend", "Backend"),
             ("cmd_vx", "Cmd vx"),
             ("cmd_wz", "Cmd wz"),
             ("sent_vx", "Sent vx"),
             ("sent_wz", "Sent wz"),
             ("fb_gear", "FB gear"),
+            ("fb_steer_gear", "FB steer"),
             ("fb_vx", "FB vx"),
-            ("fb_wz", "FB wz"),
             ("fb_unlock", "FB unlock"),
-            ("waiting_unlock", "Wait unlock"),
+            ("fb_charger", "Charger"),
             ("fb_estop", "FB estop"),
             ("fb_remote", "FB remote"),
             ("fps", "Infer FPS"),
             ("offset_px", "Offset px"),
-            ("offset_norm", "Offset norm"),
             ("heading_deg", "Heading deg"),
-            ("lost_frames", "Lost frames"),
         ]:
             row = ttk.Frame(info)
-            row.pack(fill=tk.X, padx=8, pady=4)
+            row.pack(fill=tk.X, padx=8, pady=2)
             ttk.Label(row, text=f"{title}:", width=12).pack(side=tk.LEFT)
             label = ttk.Label(row, text=self.latest_status[key])
             label.pack(side=tk.RIGHT)
@@ -563,12 +686,9 @@ class PlantRowGUI:
 
     def set_direction(self, direction: str) -> None:
         self.direction_mode = "reverse" if direction == "reverse" else "forward"
-        if self.sender is not None:
-            self.sender.request_unlock()
         self.update_direction_ui()
-        if self.runner_process is not None and self.runner_process.poll() is None:
-            self.stop_worker()
-            self.start_worker()
+        if self.args.topic_control:
+            self.publish_drive_mode()
 
     def update_direction_ui(self) -> None:
         if self.direction_mode == "reverse":
@@ -581,7 +701,37 @@ class PlantRowGUI:
             speed = abs(float(self.cruise_vx_var.get().strip()))
         except Exception:
             speed = abs(float(self.args.cruise_vx))
-        return speed if self.direction_mode == "forward" else -speed
+        return speed
+
+    def current_target_center_offset_px(self) -> float:
+        try:
+            return float(self.target_center_offset_var.get().strip())
+        except Exception:
+            return float(self.args.target_center_offset_px)
+
+    def set_target_center_offset(self, value: float) -> None:
+        self.target_center_offset_var.set(f"{float(value):.0f}")
+        self.persist_current_settings()
+
+    def adjust_target_center_offset(self, delta: float) -> None:
+        self.set_target_center_offset(self.current_target_center_offset_px() + float(delta))
+
+    def build_drive_mode_payload(self, enable: bool | None = None) -> dict[str, object]:
+        return {
+            "enable": bool(enable) if enable is not None else True,
+            "reverse": self.direction_mode == "reverse",
+            "cruise_vx": self.current_cruise_vx(),
+            "gear": self.args.gear,
+            "low_beam": bool(self.args.low_beam),
+        }
+
+    def publish_drive_mode(self, enable: bool | None = None) -> None:
+        try:
+            self.mode_publisher.start()
+        except Exception:
+            return
+        self.mode_publisher.publish(self.build_drive_mode_payload(enable=enable))
+        self._last_drive_mode_publish_ts = time.monotonic()
 
     def refresh_camera_caps(self, show_error: bool = True) -> None:
         device = normalize_device_path(self.source_var.get())
@@ -639,6 +789,7 @@ class PlantRowGUI:
         args.camera_fps = int(round(float(self.camera_fps_var.get().strip())))
         args.max_fps = float(self.infer_fps_var.get().strip())
         args.cruise_vx = self.current_cruise_vx()
+        args.target_center_offset_px = self.current_target_center_offset_px()
         return args
 
     def build_runner_command(self, args: argparse.Namespace) -> list[str]:
@@ -706,17 +857,32 @@ class PlantRowGUI:
             str(args.heading_deadband_deg),
             "--max-offset-norm",
             str(args.max_offset_norm),
+            "--target-center-offset-px",
+            str(args.target_center_offset_px),
             "--low-pass",
             str(args.low_pass),
+            "--offset-filter-alpha",
+            str(args.offset_filter_alpha),
+            "--heading-filter-alpha",
+            str(args.heading_filter_alpha),
+            "--centerline-stabilize-alpha",
+            str(args.centerline_stabilize_alpha),
+            "--centerline-max-jump-norm",
+            str(args.centerline_max_jump_norm),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--startup-unlock-cycles",
             str(args.startup_unlock_cycles),
+            "--ros-control",
             "--ros-publish",
             "--ros-image-topic",
             str(self.args.ros_image_topic),
             "--ros-status-topic",
             str(self.args.ros_status_topic),
+            "--ros-cmd-vel-topic",
+            str(self.args.ros_cmd_vel_topic),
+            "--ros-drive-mode-topic",
+            str(self.args.ros_drive_mode_topic),
             "--ros-preview-width",
             str(min(self.video_target_width, 800)),
             "--ros-preview-height",
@@ -730,6 +896,33 @@ class PlantRowGUI:
             command.append("--no-control")
         if args.debug:
             command.append("--debug")
+        return command
+
+    def build_bridge_command(self, args: argparse.Namespace) -> list[str]:
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve().with_name("fwmini_can_bridge_node.py")),
+            "--interface",
+            str(args.interface),
+            "--channel",
+            str(args.channel),
+            "--bitrate",
+            str(args.bitrate),
+            "--period-ms",
+            str(args.period_ms),
+            "--gear",
+            str(args.gear),
+            "--startup-unlock-cycles",
+            str(args.startup_unlock_cycles),
+            "--ros-cmd-vel-topic",
+            str(self.args.ros_cmd_vel_topic),
+            "--ros-drive-mode-topic",
+            str(self.args.ros_drive_mode_topic),
+            "--ros-chassis-status-topic",
+            str(self.args.ros_chassis_status_topic),
+        ]
+        if args.low_beam:
+            command.append("--low-beam")
         return command
 
     def build_runner_env(self) -> dict[str, str]:
@@ -760,6 +953,7 @@ class PlantRowGUI:
             "camera_fps": self.camera_fps_var.get().strip(),
             "max_fps": self.infer_fps_var.get().strip(),
             "cruise_vx": self.cruise_vx_var.get().strip(),
+            "target_center_offset_px": self.target_center_offset_var.get().strip(),
             "direction": self.direction_mode,
         }
         try:
@@ -768,9 +962,34 @@ class PlantRowGUI:
             messagebox.showerror("Save Error", str(exc))
 
     def start_worker(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
+        if not self.args.topic_control:
+            if self.worker is not None and self.worker.is_alive():
+                return
+            try:
+                self.runtime_args = self.build_runtime_args()
+            except ValueError as exc:
+                messagebox.showerror("Invalid Input", f"Please check camera, CAN, or speed values.\n{exc}")
+                return
+            if not self.runtime_args.no_control and self.auto_connect_var.get():
+                try:
+                    self.connect_can(show_message=False)
+                except Exception as exc:
+                    messagebox.showerror("CAN Error", str(exc))
+                    return
+            self.persist_current_settings()
+            self.worker_error = None
+            self.stop_event.clear()
+            log_runtime("GUI local worker starting")
+            with self.latest_lock:
+                self.latest_status["state"] = "STARTING"
+            self.clear_video_preview()
+            self.worker = threading.Thread(target=self.run_loop, name="plant-row-local-runner", daemon=True)
+            self.worker.start()
             return
+
         if self.runner_process is not None and self.runner_process.poll() is None:
+            return
+        if self.bridge_process is not None and self.bridge_process.poll() is None:
             return
         try:
             self.runtime_args = self.build_runtime_args()
@@ -786,19 +1005,49 @@ class PlantRowGUI:
         self.persist_current_settings()
         self.worker_error = None
         self.stop_event.clear()
+        try:
+            self.ensure_ros_master()
+            self.ros_bridge.start()
+            self.mode_publisher.start()
+        except Exception as exc:
+            messagebox.showerror("ROS Error", str(exc))
+            return
         self.ros_bridge.reset()
         with self.latest_lock:
             self.latest_status["state"] = "STARTING"
         self.clear_video_preview()
-        self.worker = threading.Thread(target=self.run_loop, name="plant-row-local-runner", daemon=True)
-        self.worker.start()
+        env = self.build_runner_env()
+        try:
+            if not self.runtime_args.no_control:
+                self.bridge_process = subprocess.Popen(
+                    self.build_bridge_command(self.runtime_args),
+                    env=env,
+                    start_new_session=True,
+                )
+            self.runner_process = subprocess.Popen(
+                self.build_runner_command(self.runtime_args),
+                env=env,
+                start_new_session=True,
+            )
+            time.sleep(0.5)
+            self.publish_drive_mode(enable=True)
+        except Exception as exc:
+            self._terminate_process(self.runner_process)
+            self._terminate_process(self.bridge_process)
+            self.runner_process = None
+            self.bridge_process = None
+            messagebox.showerror("Start Error", str(exc))
 
     def stop_worker(self) -> None:
+        if self.args.topic_control:
+            self.publish_drive_mode(enable=False)
         self.stop_event.set()
         if self.worker is not None:
             self.worker.join(timeout=2.0)
         self._terminate_process(self.runner_process)
+        self._terminate_process(self.bridge_process)
         self.runner_process = None
+        self.bridge_process = None
         self.worker = None
         self.ros_bridge.reset()
         with self.latest_lock:
@@ -809,6 +1058,8 @@ class PlantRowGUI:
                 "cmd_wz": "+0.00",
                 "sent_vx": "+0.000",
                 "sent_wz": "+0.00",
+                "drive_enable": "False",
+                "cmd_age": "-",
             }
         self.clear_video_preview()
 
@@ -860,7 +1111,10 @@ class PlantRowGUI:
             smoothed_wz = 0.0
             filtered_offset_norm = 0.0
             filtered_heading_deg = 0.0
+            stable_centerline = None
             lost_frames = 0
+            gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
+            last_gui_preview_ts = 0.0
 
             while not self.stop_event.is_set():
                 if min_interval > 0.0:
@@ -882,6 +1136,9 @@ class PlantRowGUI:
                 result = self.pipeline.process(frame)
                 mask = runner.build_mask(result)
                 centerline = runner.find_centerline_bottom_roi(mask, bottom_ratio=args.bottom_ratio)
+                centerline = runner.stabilize_centerline(stable_centerline, centerline, mask.shape[:2], args)
+                if centerline.found:
+                    stable_centerline = centerline
                 process_done = time.perf_counter()
 
                 if last_loop_done > 0.0:
@@ -895,15 +1152,19 @@ class PlantRowGUI:
                 offset_px = 0.0
                 offset_norm = 0.0
                 heading_deg = 0.0
+                target_vx = self.current_cruise_vx()
+                if self.direction_mode == "reverse":
+                    target_vx = -target_vx
 
                 if centerline.found and centerline.bottom is not None:
                     lost_frames = 0
-                    offset_px = float(centerline.bottom[0] - (width * 0.5))
+                    target_offset_px = self.current_target_center_offset_px()
+                    target_x = runner.target_center_x(width, argparse.Namespace(target_center_offset_px=target_offset_px))
+                    offset_px = float(centerline.bottom[0] - target_x)
                     offset_norm = offset_px / max(1.0, width * 0.5)
                     heading_deg = runner.compute_heading_deg(centerline)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
-                    target_vx = self.current_cruise_vx()
                     body_cmd, smoothed_wz = runner.compute_track_command(
                         offset_norm=filtered_offset_norm,
                         heading_deg=filtered_heading_deg,
@@ -931,33 +1192,40 @@ class PlantRowGUI:
                 else:
                     feedback = {}
 
-                overlay = runner.make_overlay(
-                    frame=frame,
-                    mask=mask,
-                    centerline=centerline,
-                    offset_px=offset_px,
-                    offset_norm=offset_norm,
-                    heading_deg=heading_deg,
-                    body_cmd=body_cmd,
-                    found=centerline.found,
-                    infer_fps=infer_fps,
-                )
-                preview = self.prepare_preview(
-                    overlay,
-                    target_width=self.video_target_width,
-                    target_height=self.video_target_height,
-                )
+                frame_b64 = None
+                now_preview = time.perf_counter()
+                if gui_preview_interval <= 0.0 or (now_preview - last_gui_preview_ts) >= gui_preview_interval:
+                    overlay = runner.make_overlay(
+                        frame=frame,
+                        mask=mask,
+                        centerline=centerline,
+                        offset_px=offset_px,
+                        offset_norm=offset_norm,
+                        heading_deg=heading_deg,
+                        body_cmd=body_cmd,
+                        found=centerline.found,
+                        infer_fps=infer_fps,
+                        target_center_offset_px=self.current_target_center_offset_px(),
+                    )
+                    preview = self.prepare_preview(
+                        overlay,
+                        target_width=min(self.video_target_width, int(args.gui_preview_width)),
+                        target_height=min(self.video_target_height, int(args.gui_preview_height)),
+                    )
 
-                ok, encoded = cv2.imencode(".png", preview)
-                if not ok:
-                    raise RuntimeError("failed to encode GUI frame")
-                frame_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+                    ok, encoded = cv2.imencode(".png", preview, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    if not ok:
+                        raise RuntimeError("failed to encode GUI frame")
+                    frame_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+                    last_gui_preview_ts = now_preview
 
                 with self.latest_lock:
                     ctrl_fb = feedback.get("ctrl_fb", {})
+                    steering_fb = feedback.get("steering_ctrl_fb", {})
                     io_fb = feedback.get("io_fb", {})
                     runtime_fb = feedback.get("_runtime", {})
-                    self.last_frame_b64 = frame_b64
+                    if frame_b64 is not None:
+                        self.last_frame_b64 = frame_b64
                     self.latest_status = {
                         "state": "TRACK" if centerline.found else "LOST",
                         "backend": self.backend,
@@ -970,20 +1238,30 @@ class PlantRowGUI:
                         "sent_vx": f"{float(runtime_fb.get('sent_body_vx', 0.0)):+.3f}",
                         "sent_wz": f"{float(runtime_fb.get('sent_body_wz', 0.0)):+.2f}",
                         "fb_gear": str(ctrl_fb.get("gear", "-")),
+                        "fb_steer_gear": str(steering_fb.get("gear", "-")),
                         "fb_vx": str(ctrl_fb.get("vx_mps", "-")),
                         "fb_wz": str(ctrl_fb.get("wz_dps", "-")),
                         "fb_unlock": str(io_fb.get("unlock_ok", "-")),
+                        "fb_charger": str(io_fb.get("manual_charger", "-")),
                         "waiting_unlock": str(runtime_fb.get("waiting_unlock", "-")),
+                        "gear_sync_wait": str(runtime_fb.get("gear_sync_wait", "-")),
+                        "gear_sync_count": str(runtime_fb.get("gear_sync_count", "-")),
+                        "unlock_fallback": str(runtime_fb.get("unlock_fallback", "-")),
+                        "unlock_wait_s": f"{float(runtime_fb.get('unlock_wait_s', 0.0)):.2f}",
                         "fb_estop": str(io_fb.get("estop", "-")),
                         "fb_remote": str(io_fb.get("remote_control", "-")),
+                        "drive_enable": "True",
+                        "cmd_age": "0.00",
                         "lost_frames": str(lost_frames),
                     }
+                    self.latest_status["summary"] = self.build_summary_text(self.latest_status)
                 last_loop_done = time.perf_counter()
                 if min_interval > 0.0:
                     now = time.perf_counter()
                     if now - next_deadline > min_interval:
                         next_deadline = now
         except BaseException as exc:  # noqa: BLE001
+            log_runtime(f"GUI run_loop error: {exc!r}")
             self.worker_error = str(exc)
         finally:
             if capture is not None:
@@ -995,6 +1273,7 @@ class PlantRowGUI:
                 except Exception as exc:  # noqa: BLE001
                     self.worker_error = str(exc)
             self.sender = None
+            log_runtime("GUI run_loop stopped")
             with self.latest_lock:
                 if self.latest_status.get("state") != "ERROR":
                     self.latest_status["state"] = "STOPPED"
@@ -1008,6 +1287,54 @@ class PlantRowGUI:
         resized_h = max(1, int(h * scale))
         interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
         return cv2.resize(frame, (resized_w, resized_h), interpolation=interpolation)
+
+    def build_diag_text(self, status: dict[str, str]) -> str:
+        if self.bridge_process is not None and self.bridge_process.poll() is not None:
+            return "CAN bridge exited"
+        if self.runner_process is not None and self.runner_process.poll() is not None:
+            return "Runner exited"
+        if status.get("fb_estop") == "True":
+            return "E-stop active"
+        if status.get("fb_remote") == "True":
+            return "Remote control active"
+        if status.get("fb_charger") == "True":
+            return "Manual charger active"
+        if status.get("drive_enable") == "False":
+            return "Drive disabled"
+        if status.get("gear_sync_wait") == "True":
+            body = status.get("fb_gear", "-")
+            steer = status.get("fb_steer_gear", "-")
+            count = status.get("gear_sync_count", "0")
+            return f"Sync gear b={body} s={steer} n={count}"
+        if self.args.topic_control:
+            cmd_age = status.get("cmd_age", "-")
+            if cmd_age in {"-", "inf"}:
+                return "No cmd_vel"
+            try:
+                if float(cmd_age) > 0.8:
+                    return "cmd_vel timeout"
+            except Exception:
+                pass
+        if status.get("unlock_fallback") == "True":
+            return "Unlock fallback, sending"
+        if status.get("waiting_unlock") == "True":
+            wait_s = status.get("unlock_wait_s", "-")
+            return f"Unlocking {wait_s}s"
+        sent_vx = status.get("sent_vx", "+0.000")
+        try:
+            if abs(float(sent_vx)) > 0.005:
+                return "Sending to chassis"
+        except Exception:
+            pass
+        return "Tracking, zero output"
+
+    def build_summary_text(self, status: dict[str, str]) -> str:
+        return (
+            f"b={status.get('fb_gear', '-')} s={status.get('fb_steer_gear', '-')} "
+            f"sent={status.get('sent_vx', '+0.000')}/{status.get('sent_wz', '+0.00')} "
+            f"fb={status.get('fb_vx', '-')} unlock={status.get('fb_unlock', '-')} "
+            f"rmt={status.get('fb_remote', '-')} chg={status.get('fb_charger', '-')}"
+        )
 
     def refresh_ui(self) -> None:
         if self.worker_error:
@@ -1050,6 +1377,14 @@ class PlantRowGUI:
             and self.runner_process is not None
         ):
             status["state"] = "WAITING"
+
+        if self.runner_process is not None and self.runner_process.poll() is None:
+            now = time.monotonic()
+            if now - self._last_drive_mode_publish_ts > 0.5:
+                self.publish_drive_mode(enable=True)
+
+        status["summary"] = self.build_summary_text(status)
+        status["diag"] = self.build_diag_text(status)
 
         for key, label in self.info_labels.items():
             label.configure(text=status.get(key, ""))

@@ -4,3 +4,4 @@ __pycache__/
 *.mp4
 .codex
 plant_row_gui_config.json
+linerun_runtime.log
