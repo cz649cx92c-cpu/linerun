@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import math
@@ -527,17 +528,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--bitrate", type=int, default=500000)
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
-    parser.add_argument("--cruise-vx", type=float, default=0.20, help="直行巡航速度 m/s")
+    parser.add_argument("--cruise-vx", type=float, default=0.08, help="直行巡航速度 m/s")
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=3.0, help="最大角速度 deg/s")
+    parser.add_argument("--max-wz", type=float, default=2.0, help="最大角速度 deg/s")
     parser.add_argument("--steer-sign", type=float, default=-1.0, help="转向符号，默认适配 a=左转、d=右转")
-    parser.add_argument("--kp-offset", type=float, default=10.0, help="横向偏差比例增益")
-    parser.add_argument("--kp-heading", type=float, default=0.12, help="朝向偏差比例增益")
+    parser.add_argument("--kp-offset", type=float, default=8.0, help="横向偏差比例增益")
+    parser.add_argument("--kp-heading", type=float, default=0.10, help="朝向偏差比例增益")
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5, help="朝向误差小于该角度时不参与转向")
     parser.add_argument("--max-offset-norm", type=float, default=0.055, help="横向偏差超过该比例时强制回中")
     parser.add_argument("--target-center-offset-px", type=float, default=0.0, help="Vehicle reference line offset in image pixels; positive moves right")
-    parser.add_argument("--control-lookahead-ratio", type=float, default=0.55, help="控制参考点在中线上的前视比例，0=底部，1=顶部")
-    parser.add_argument("--crossing-reset-norm", type=float, default=0.10, help="误差越过中线且小于该值时快速回正")
+    parser.add_argument("--control-lookahead-ratio", type=float, default=0.70, help="控制参考点在中线上的前视比例，0=底部，1=顶部")
+    parser.add_argument("--crossing-reset-norm", type=float, default=0.12, help="误差越过中线且小于该值时快速回正")
     parser.add_argument("--low-pass", type=float, default=0.35, help="0-1，越大越跟手，越小越平滑")
     parser.add_argument("--offset-filter-alpha", type=float, default=0.30, help="横向偏差滤波，越小越稳")
     parser.add_argument("--heading-filter-alpha", type=float, default=0.24, help="朝向偏差滤波，越小越稳")
@@ -562,6 +563,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ros-preview-height", type=int, default=540, help="Published preview height")
     parser.add_argument("--forward-wz-sign", type=float, default=1.0, help="Forward mode yaw sign multiplier after control output")
     parser.add_argument("--reverse-wz-sign", type=float, default=1.0, help="Reverse mode yaw sign multiplier after control output")
+    parser.add_argument("--reverse-turn-scale", type=float, default=0.8, help="Reverse mode yaw multiplier")
+    parser.add_argument("--reverse-kp-offset", type=float, default=9.0, help="Reverse mode lateral gain")
+    parser.add_argument("--reverse-kp-heading", type=float, default=0.08, help="Reverse mode heading gain")
+    parser.add_argument("--reverse-max-wz", type=float, default=1.5, help="Reverse mode max yaw")
+    parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.45, help="Reverse mode control lookahead")
+    parser.add_argument("--reverse-crossing-reset-norm", type=float, default=0.15, help="Reverse mode crossing reset threshold")
     parser.add_argument("--debug", action="store_true")
     return parser.parse_args()
 
@@ -692,6 +699,18 @@ def centerline_control_point(centerline: CenterlineResult, args: argparse.Namesp
     x = (1.0 - lookahead) * float(bottom_x) + lookahead * float(top_x)
     y = (1.0 - lookahead) * float(bottom_y) + lookahead * float(top_y)
     return x, y
+
+
+def control_args_for_direction(args: argparse.Namespace, reverse: bool) -> argparse.Namespace:
+    if not reverse:
+        return args
+    tuned = copy.copy(args)
+    tuned.kp_offset = float(getattr(args, "reverse_kp_offset", 9.0))
+    tuned.kp_heading = float(getattr(args, "reverse_kp_heading", 0.08))
+    tuned.max_wz = float(getattr(args, "reverse_max_wz", 1.5))
+    tuned.control_lookahead_ratio = float(getattr(args, "reverse_control_lookahead_ratio", 0.45))
+    tuned.crossing_reset_norm = float(getattr(args, "reverse_crossing_reset_norm", 0.15))
+    return tuned
 
 
 def _point_distance(a: tuple[int, int] | None, b: tuple[int, int] | None) -> float:
@@ -896,11 +915,6 @@ def draw_vehicle_direction_line(frame: np.ndarray, target_center_offset_px: floa
 def draw_extended_centerline(frame: np.ndarray, centerline: CenterlineResult) -> np.ndarray:
     if not centerline.found or centerline.top is None or centerline.bottom is None:
         return frame
-
-    trapezoid = getattr(centerline, "trapezoid", None)
-    if trapezoid is not None:
-        points = np.array(trapezoid, dtype=np.int32).reshape((-1, 1, 2))
-        cv2.polylines(frame, [points], isClosed=True, color=(255, 0, 255), thickness=2, lineType=cv2.LINE_AA)
 
     h, w = frame.shape[:2]
     x1, y1 = centerline.top
@@ -1166,8 +1180,9 @@ def run_with_args(args: argparse.Namespace) -> int:
             effective_low_beam = bool(mode_low_beam) if mode_low_beam is not None else bool(args.low_beam)
             steering_cmd = SteeringCommand(gear=effective_gear, speed=0.0, angle=0.0)
             io_cmd = IOCommand(light_mode="free" if effective_low_beam else "auto", low_beam=effective_low_beam)
+            control_args = control_args_for_direction(args, mode_reverse)
 
-            control_point = centerline_control_point(centerline, args)
+            control_point = centerline_control_point(centerline, control_args)
             if mode_enable and (not process_too_slow) and control_point is not None:
                 lost_frames = 0
                 target_x = target_center_x(width, args)
@@ -1178,7 +1193,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                 filtered_heading_deg = smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
                 crossing_reset = (
                     previous_offset_norm * filtered_offset_norm < 0.0
-                    and abs(filtered_offset_norm) < float(getattr(args, "crossing_reset_norm", 0.10))
+                    and abs(filtered_offset_norm) < float(getattr(control_args, "crossing_reset_norm", 0.10))
                 )
                 if crossing_reset:
                     smoothed_wz = 0.0
@@ -1188,7 +1203,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                     heading_deg=filtered_heading_deg,
                     cruise_vx=effective_cruise_vx,
                     smoothed_wz=smoothed_wz,
-                    args=args,
+                    args=control_args,
                 )
                 previous_offset_norm = filtered_offset_norm
             else:
@@ -1203,13 +1218,14 @@ def run_with_args(args: argparse.Namespace) -> int:
                     body_cmd = compute_search_command(
                         cruise_vx=effective_cruise_vx,
                         smoothed_wz=smoothed_wz,
-                        args=args,
+                        args=control_args,
                     )
             body_cmd.gear = effective_gear
             if body_cmd.vx >= 0.0:
                 body_cmd.wz *= float(args.forward_wz_sign)
             else:
                 body_cmd.wz *= float(args.reverse_wz_sign)
+                body_cmd.wz *= float(np.clip(getattr(args, "reverse_turn_scale", 0.8), 0.05, 1.0))
 
             if ros_control is not None:
                 ros_control.publish(body_cmd)

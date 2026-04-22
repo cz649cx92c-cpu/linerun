@@ -198,17 +198,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--bitrate", type=int, default=500000)
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
-    parser.add_argument("--cruise-vx", type=float, default=0.20)
+    parser.add_argument("--cruise-vx", type=float, default=0.08)
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=3.0)
+    parser.add_argument("--max-wz", type=float, default=2.0)
     parser.add_argument("--steer-sign", type=float, default=-1.0)
-    parser.add_argument("--kp-offset", type=float, default=10.0)
-    parser.add_argument("--kp-heading", type=float, default=0.12)
+    parser.add_argument("--kp-offset", type=float, default=8.0)
+    parser.add_argument("--kp-heading", type=float, default=0.10)
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
-    parser.add_argument("--control-lookahead-ratio", type=float, default=0.55)
-    parser.add_argument("--crossing-reset-norm", type=float, default=0.10)
+    parser.add_argument("--control-lookahead-ratio", type=float, default=0.70)
+    parser.add_argument("--crossing-reset-norm", type=float, default=0.12)
     parser.add_argument("--low-pass", type=float, default=0.35)
     parser.add_argument("--offset-filter-alpha", type=float, default=0.30)
     parser.add_argument("--heading-filter-alpha", type=float, default=0.24)
@@ -235,6 +235,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gui-preview-height", type=int, default=360)
     parser.add_argument("--gui-max-fps", type=float, default=5.0)
     parser.add_argument("--window-width", type=int, default=1280)
+    parser.add_argument("--forward-wz-sign", type=float, default=1.0)
+    parser.add_argument("--reverse-wz-sign", type=float, default=1.0)
+    parser.add_argument("--reverse-turn-scale", type=float, default=0.8)
+    parser.add_argument("--reverse-kp-offset", type=float, default=9.0)
+    parser.add_argument("--reverse-kp-heading", type=float, default=0.08)
+    parser.add_argument("--reverse-max-wz", type=float, default=1.5)
+    parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.45)
+    parser.add_argument("--reverse-crossing-reset-norm", type=float, default=0.15)
     parser.add_argument("--debug", action="store_true")
     return parser.parse_args()
 
@@ -560,7 +568,21 @@ class PlantRowGUI:
         saved_speed = self.saved_config.get("cruise_vx", f"{self.args.cruise_vx:.2f}")
         self.cruise_vx_var = tk.StringVar(value=str(saved_speed))
         self._add_labeled_entry(drive, "Speed", self.cruise_vx_var)
-        saved_offset = self.saved_config.get("target_center_offset_px", f"{self.args.target_center_offset_px:.0f}")
+        saved_offset = self.saved_config.get(
+            "forward_target_center_offset_px",
+            self.saved_config.get("target_center_offset_px", f"{self.args.target_center_offset_px:.0f}"),
+        )
+        try:
+            self.forward_target_center_offset_px = float(saved_offset)
+        except Exception:
+            self.forward_target_center_offset_px = float(self.args.target_center_offset_px)
+        try:
+            saved_reverse_offset = float(self.saved_config.get("reverse_target_center_offset_px", str(-self.forward_target_center_offset_px)))
+        except Exception:
+            saved_reverse_offset = -self.forward_target_center_offset_px
+        self.reverse_target_center_offset_px = saved_reverse_offset
+        if self.direction_mode == "reverse":
+            saved_offset = f"{self.reverse_target_center_offset_px:.0f}"
         self.target_center_offset_var = tk.StringVar(value=str(saved_offset))
         self._add_labeled_entry(drive, "Line offset px", self.target_center_offset_var)
         offset_buttons = ttk.Frame(drive)
@@ -692,10 +714,25 @@ class PlantRowGUI:
                 self.refresh_can_status()
 
     def set_direction(self, direction: str) -> None:
+        current_offset = self.current_target_center_offset_px()
+        if self.direction_mode == "reverse":
+            self.reverse_target_center_offset_px = current_offset
+        else:
+            self.forward_target_center_offset_px = current_offset
         self.direction_mode = "reverse" if direction == "reverse" else "forward"
+        if self.direction_mode == "reverse":
+            if abs(self.reverse_target_center_offset_px + self.forward_target_center_offset_px) < 1e-6:
+                next_offset = self.reverse_target_center_offset_px
+            else:
+                next_offset = -self.forward_target_center_offset_px
+                self.reverse_target_center_offset_px = next_offset
+        else:
+            next_offset = self.forward_target_center_offset_px
+        self.target_center_offset_var.set(f"{next_offset:.0f}")
         self.update_direction_ui()
         if self.args.topic_control:
             self.publish_drive_mode()
+        self.persist_current_settings()
 
     def update_direction_ui(self) -> None:
         if self.direction_mode == "reverse":
@@ -718,6 +755,10 @@ class PlantRowGUI:
 
     def set_target_center_offset(self, value: float) -> None:
         self.target_center_offset_var.set(f"{float(value):.0f}")
+        if self.direction_mode == "reverse":
+            self.reverse_target_center_offset_px = float(value)
+        else:
+            self.forward_target_center_offset_px = float(value)
         self.persist_current_settings()
 
     def adjust_target_center_offset(self, delta: float) -> None:
@@ -890,6 +931,22 @@ class PlantRowGUI:
             str(args.safety_stop_offset_norm),
             "--safety-stop-heading-deg",
             str(args.safety_stop_heading_deg),
+            "--forward-wz-sign",
+            str(args.forward_wz_sign),
+            "--reverse-wz-sign",
+            str(args.reverse_wz_sign),
+            "--reverse-turn-scale",
+            str(args.reverse_turn_scale),
+            "--reverse-kp-offset",
+            str(args.reverse_kp_offset),
+            "--reverse-kp-heading",
+            str(args.reverse_kp_heading),
+            "--reverse-max-wz",
+            str(args.reverse_max_wz),
+            "--reverse-control-lookahead-ratio",
+            str(args.reverse_control_lookahead_ratio),
+            "--reverse-crossing-reset-norm",
+            str(args.reverse_crossing_reset_norm),
             "--startup-unlock-cycles",
             str(args.startup_unlock_cycles),
             "--ros-control",
@@ -977,6 +1034,8 @@ class PlantRowGUI:
             "max_fps": self.infer_fps_var.get().strip(),
             "cruise_vx": self.cruise_vx_var.get().strip(),
             "target_center_offset_px": self.target_center_offset_var.get().strip(),
+            "forward_target_center_offset_px": f"{float(self.forward_target_center_offset_px):.0f}",
+            "reverse_target_center_offset_px": f"{float(self.reverse_target_center_offset_px):.0f}",
             "direction": self.direction_mode,
         }
         try:
@@ -1191,8 +1250,9 @@ class PlantRowGUI:
                 target_vx = self.current_cruise_vx()
                 if self.direction_mode == "reverse":
                     target_vx = -target_vx
+                control_args = runner.control_args_for_direction(args, self.direction_mode == "reverse")
 
-                control_point = runner.centerline_control_point(centerline, args)
+                control_point = runner.centerline_control_point(centerline, control_args)
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
@@ -1204,7 +1264,7 @@ class PlantRowGUI:
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
                     crossing_reset = (
                         previous_offset_norm * filtered_offset_norm < 0.0
-                        and abs(filtered_offset_norm) < float(getattr(args, "crossing_reset_norm", 0.10))
+                        and abs(filtered_offset_norm) < float(getattr(control_args, "crossing_reset_norm", 0.10))
                     )
                     if crossing_reset:
                         smoothed_wz = 0.0
@@ -1214,8 +1274,11 @@ class PlantRowGUI:
                         heading_deg=filtered_heading_deg,
                         cruise_vx=target_vx,
                         smoothed_wz=smoothed_wz,
-                        args=args,
+                        args=control_args,
                     )
+                    if target_vx < 0.0:
+                        body_cmd.wz *= float(args.reverse_wz_sign)
+                        body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
                     previous_offset_norm = filtered_offset_norm
                 else:
                     lost_frames += 1
@@ -1228,8 +1291,11 @@ class PlantRowGUI:
                         body_cmd = runner.compute_search_command(
                             cruise_vx=target_vx,
                             smoothed_wz=smoothed_wz,
-                            args=args,
+                            args=control_args,
                         )
+                        if target_vx < 0.0:
+                            body_cmd.wz *= float(args.reverse_wz_sign)
+                            body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
 
                 if sender is not None:
                     sender.update(body_cmd, steering_cmd, io_cmd)
