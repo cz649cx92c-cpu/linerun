@@ -238,14 +238,17 @@ class CommandSender:
         period_s: float,
         initial_state: ControlState,
         startup_unlock_cycles: int = 0,
+        command_timeout_s: float = 0.0,
     ) -> None:
         self.interface = interface
         self.channel = channel
         self.bitrate = int(bitrate)
         self.period_s = float(period_s)
+        self.command_timeout_s = max(0.0, float(command_timeout_s))
         self.startup_unlock_cycles = max(0, int(startup_unlock_cycles))
         self._unlock_pending = self.startup_unlock_cycles
         self._state = initial_state
+        self._last_update_ts = time.monotonic()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -275,6 +278,8 @@ class CommandSender:
             "unlock_now": False,
             "unlock_fallback": False,
             "unlock_wait_s": 0.0,
+            "command_stale": False,
+            "command_age_s": 0.0,
         }
         self._stop_requested = False
 
@@ -296,6 +301,7 @@ class CommandSender:
     def update(self, body: BodyCommand, steering: SteeringCommand, io: IOCommand) -> None:
         with self._lock:
             self._state = ControlState(body=body, steering=steering, io=io, sequence=self._state.sequence + 1)
+            self._last_update_ts = time.monotonic()
 
     def request_unlock(self, cycles: int = 8) -> None:
         with self._lock:
@@ -324,19 +330,29 @@ class CommandSender:
             while not self._stop.is_set():
                 with self._lock:
                     state = self._state
+                    command_age_s = time.monotonic() - self._last_update_ts
                     if self._unlock_pending > 0:
                         self._queue_unlock_sequence(max(1, self._unlock_pending // 4))
                         self._unlock_pending = 0
 
+                command_stale = self.command_timeout_s > 0.0 and command_age_s > self.command_timeout_s
+                if command_stale and state.body.gear not in {"park", "neutral"}:
+                    state = ControlState(
+                        body=BodyCommand(gear=state.body.gear, vx=0.0, vy=0.0, wz=0.0),
+                        steering=state.steering,
+                        io=state.io,
+                        sequence=state.sequence,
+                    )
+
                 io_feedback = self._feedback.get("io_fb", {})
                 gear = state.body.gear
+                steering_feedback = self._feedback.get("steering_ctrl_fb", {})
                 if gear != self._last_sent_gear:
                     self._log_runtime(f"gear request {self._last_sent_gear}->{gear}")
                     controller.send_body(BodyCommand(gear=gear, vx=0.0, vy=0.0, wz=0.0))
-                    # Keep body and steering modes synchronized. The control
-                    # project sends a matching steering gear frame for 4t4d in
-                    # its direct/gamepad paths; omitting it can leave the chassis
-                    # parked even while body commands are being sent.
+                    # Synchronize body and steering once when the mode changes.
+                    # Autorun2, which is confirmed to move this chassis, does not
+                    # keep sending 4t4d steering zero-speed frames while driving.
                     controller.send_steering(SteeringCommand(gear=gear, speed=0.0, angle=0.0))
                     self._last_sent_gear = gear
                     self._active_gear_sync_count = 0
@@ -397,19 +413,23 @@ class CommandSender:
                     self._last_unlock_pulse_ts = now
 
                 # Keep the body control frame alive while unlock pulses are being
-                # sent. Some FW-mini units drop back to park if they only receive a
-                # one-shot gear request followed by zero-motion frames.
+                # sent, but do not continuously send 4t4d steering zero-speed
+                # frames. Autorun2 only sends those on gear changes/resync, and
+                # this avoids overwriting the body velocity path on this chassis.
                 body_cmd = state.body
 
                 if body_cmd.gear != "crab":
                     controller.send_body(body_cmd)
-                    if body_cmd.gear == "4t4d":
-                        controller.send_steering(SteeringCommand(gear="4t4d", speed=0.0, angle=0.0))
                 if state.steering.gear != "4t4d":
                     controller.send_steering(state.steering)
 
                 io_cmd = state.io
                 unlock_now = self._unlock_sequence.pop(0) if self._unlock_sequence else False
+                if motion_active and state.body.gear in {"4t4d", "crab"}:
+                    # Match the proven headless gamepad behavior: keep asserting
+                    # unlock while actively commanding motion. Some FW-mini units
+                    # accept the gear but hold vx=0 unless unlock is kept high.
+                    unlock_now = True
                 if unlock_now:
                     io_cmd = IOCommand(
                         light_mode=state.io.light_mode,
@@ -425,7 +445,7 @@ class CommandSender:
                         "send "
                         f"gear={body_cmd.gear} vx={body_cmd.vx:+.3f} "
                         f"wz={body_cmd.wz:+.2f} unlock={unlock_now} "
-                        f"fb_unlock={reported_unlock_ok} steer_keepalive={body_cmd.gear == '4t4d'}"
+                        f"fb_unlock={reported_unlock_ok} steer_sync={str(steering_feedback.get('gear', '-'))}"
                     )
                     self._last_motion_log_ts = now
 
@@ -442,6 +462,8 @@ class CommandSender:
                         "unlock_now": unlock_now,
                         "unlock_fallback": unlock_fallback,
                         "unlock_wait_s": unlock_wait_s,
+                        "command_stale": command_stale,
+                        "command_age_s": command_age_s,
                     }
 
                 msgs = controller.poll(limit=10)
@@ -507,19 +529,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
     parser.add_argument("--cruise-vx", type=float, default=0.20, help="直行巡航速度 m/s")
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=12.0, help="最大角速度 deg/s")
+    parser.add_argument("--max-wz", type=float, default=3.0, help="最大角速度 deg/s")
     parser.add_argument("--steer-sign", type=float, default=-1.0, help="转向符号，默认适配 a=左转、d=右转")
-    parser.add_argument("--kp-offset", type=float, default=30.0, help="横向偏差比例增益")
-    parser.add_argument("--kp-heading", type=float, default=0.28, help="朝向偏差比例增益")
+    parser.add_argument("--kp-offset", type=float, default=10.0, help="横向偏差比例增益")
+    parser.add_argument("--kp-heading", type=float, default=0.12, help="朝向偏差比例增益")
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5, help="朝向误差小于该角度时不参与转向")
     parser.add_argument("--max-offset-norm", type=float, default=0.055, help="横向偏差超过该比例时强制回中")
     parser.add_argument("--target-center-offset-px", type=float, default=0.0, help="Vehicle reference line offset in image pixels; positive moves right")
-    parser.add_argument("--low-pass", type=float, default=0.55, help="0-1，越大越跟手，越小越平滑")
-    parser.add_argument("--offset-filter-alpha", type=float, default=0.42, help="横向偏差滤波，越小越稳")
-    parser.add_argument("--heading-filter-alpha", type=float, default=0.36, help="朝向偏差滤波，越小越稳")
+    parser.add_argument("--control-lookahead-ratio", type=float, default=0.55, help="控制参考点在中线上的前视比例，0=底部，1=顶部")
+    parser.add_argument("--crossing-reset-norm", type=float, default=0.10, help="误差越过中线且小于该值时快速回正")
+    parser.add_argument("--low-pass", type=float, default=0.35, help="0-1，越大越跟手，越小越平滑")
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.30, help="横向偏差滤波，越小越稳")
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.24, help="朝向偏差滤波，越小越稳")
     parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32, help="梯形中线跨帧滤波，越小越稳")
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055, help="中线单帧最大跳变比例，超过则保持上一帧")
     parser.add_argument("--lost-stop-frames", type=int, default=12, help="连续多少帧丢线后停车")
+    parser.add_argument("--command-timeout-s", type=float, default=0.0, help="超过该时间没有新视觉命令则停车；0 表示不按时间硬停车")
+    parser.add_argument("--max-process-s", type=float, default=0.0, help="单帧视觉处理超过该时间则本帧停车；0 表示不按推理耗时硬停车")
+    parser.add_argument("--safety-stop-offset-norm", type=float, default=0.26, help="横向偏差超过该比例则停车")
+    parser.add_argument("--safety-stop-heading-deg", type=float, default=18.0, help="中线角度超过该值则停车")
+    parser.add_argument("--no-latest-frame-reader", action="store_true", help="禁用后台最新帧读取线程")
     parser.add_argument("--startup-unlock-cycles", type=int, default=8, help="上电时发送若干次 unlock")
     parser.add_argument("--low-beam", action="store_true", help="运行时打开近光灯")
     parser.add_argument("--no-control", action="store_true", help="Run vision only without sending vehicle control")
@@ -559,6 +588,62 @@ def open_capture(args: argparse.Namespace) -> cv2.VideoCapture:
     return capture
 
 
+def is_camera_source(source: str) -> bool:
+    return source.isdigit() or source.startswith("/dev/video")
+
+
+class LatestFrameReader:
+    def __init__(self, capture: cv2.VideoCapture) -> None:
+        self.capture = capture
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._frame: np.ndarray | None = None
+        self._timestamp = 0.0
+        self._error: BaseException | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="latest-camera-frame", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        if self._error is not None:
+            raise RuntimeError(f"failed to start camera reader: {self._error}") from self._error
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                ok, frame = self.capture.read()
+                if not ok or frame is None:
+                    self._error = RuntimeError("camera stream ended or read failed")
+                    self._ready.set()
+                    break
+                with self._lock:
+                    self._frame = frame
+                    self._timestamp = time.perf_counter()
+                self._ready.set()
+        except BaseException as exc:  # noqa: BLE001
+            self._error = exc
+            self._ready.set()
+
+    def read(self, timeout_s: float = 1.0) -> tuple[bool, np.ndarray | None, float]:
+        deadline = time.perf_counter() + max(0.0, float(timeout_s))
+        while True:
+            if self._error is not None:
+                raise RuntimeError(f"camera reader stopped: {self._error}") from self._error
+            with self._lock:
+                if self._frame is not None:
+                    return True, self._frame.copy(), self._timestamp
+            if time.perf_counter() >= deadline:
+                return False, None, 0.0
+            time.sleep(0.005)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
 def flip_frame(frame: np.ndarray, mode: str) -> np.ndarray:
     if mode == "horizontal":
         return cv2.flip(frame, 1)
@@ -596,6 +681,17 @@ def compute_heading_deg(centerline: CenterlineResult) -> float:
     if abs(dy) < 1e-6:
         return 0.0
     return math.degrees(math.atan2(dx, dy))
+
+
+def centerline_control_point(centerline: CenterlineResult, args: argparse.Namespace) -> tuple[float, float] | None:
+    if not centerline.found or centerline.top is None or centerline.bottom is None:
+        return None
+    lookahead = float(np.clip(getattr(args, "control_lookahead_ratio", 0.55), 0.0, 1.0))
+    bottom_x, bottom_y = centerline.bottom
+    top_x, top_y = centerline.top
+    x = (1.0 - lookahead) * float(bottom_x) + lookahead * float(top_x)
+    y = (1.0 - lookahead) * float(bottom_y) + lookahead * float(top_y)
+    return x, y
 
 
 def _point_distance(a: tuple[int, int] | None, b: tuple[int, int] | None) -> float:
@@ -681,55 +777,66 @@ def compute_track_command(
     recenter_mode = offset_abs > float(args.max_offset_norm)
     heading_for_control = 0.0 if abs(heading_deg) < float(args.heading_deadband_deg) else heading_deg
     heading_abs = abs(heading_for_control)
-    previous_sign = 1.0 if smoothed_wz >= 0.0 else -1.0
+    far_offline = (
+        offset_abs > float(getattr(args, "safety_stop_offset_norm", 0.26))
+        or heading_abs > float(getattr(args, "safety_stop_heading_deg", 18.0))
+    )
 
-    # Small centerline jitter near the center should not trigger visible steering.
-    if offset_abs < 0.018 and heading_abs < 1.2 and not recenter_mode:
+    # With slow inference, corrections must be short. Once the line is close to
+    # center, decay yaw quickly so the chassis straightens before the next frame.
+    if offset_abs < 0.035 and heading_abs < 2.2:
         raw_wz = 0.0
     elif recenter_mode:
         raw_wz = args.steer_sign * (
-            (args.kp_offset * 1.35) * offset_norm + (args.kp_heading * 0.5) * heading_for_control
+            (args.kp_offset * 0.9) * offset_norm + (args.kp_heading * 0.35) * heading_for_control
         )
     else:
         raw_wz = args.steer_sign * (
             args.kp_offset * offset_norm + args.kp_heading * heading_for_control
         )
 
-    # If the detected centerline suddenly looks far away, do not snap into a large
-    # correction. Keep following the previous gentle arc and search for the next
-    # stable centerline instead of trying to pivot toward the current noisy target.
     searching_forward = offset_abs > 0.22 or heading_abs > 14.0
     if searching_forward:
-        if abs(smoothed_wz) < 0.2:
-            raw_wz = 0.0
-        else:
-            raw_wz = previous_sign * min(abs(smoothed_wz), 1.2)
+        raw_wz = clamp(raw_wz, -0.75, 0.75)
+    if far_offline and abs(raw_wz) < 0.2:
+        raw_wz = clamp(args.steer_sign * args.kp_offset * offset_norm, -0.75, 0.75)
 
-    # In plant rows we never want an in-place turning feel. Keep yaw corrections
-    # small and continuous so the chassis only makes gentle steering adjustments.
-    turn_limit = min(float(args.max_wz), 1.5 + 4.2 * min(offset_abs, 0.22))
+    # In plant rows with delayed vision, avoid sustained arcs. Use small pulses,
+    # then return toward zero quickly.
+    turn_limit = min(float(args.max_wz), 0.55 + 2.2 * min(offset_abs, 0.22))
     if recenter_mode:
-        turn_limit = max(turn_limit, min(float(args.max_wz), 3.0))
+        turn_limit = max(turn_limit, min(float(args.max_wz), 1.2))
     if searching_forward:
-        turn_limit = min(turn_limit, 1.2)
+        turn_limit = min(turn_limit, 0.75)
     target_wz = clamp(raw_wz, -turn_limit, turn_limit)
-    limited_wz = slew_limit(target_wz, smoothed_wz, max_step=1.15)
-    smoothed_wz = smooth_value(smoothed_wz, limited_wz, min(float(args.low_pass), 0.55))
+    limited_wz = slew_limit(target_wz, smoothed_wz, max_step=0.45)
+    alpha = min(float(args.low_pass), 0.35)
+    if target_wz == 0.0:
+        alpha = max(alpha, 0.72)
+    smoothed_wz = smooth_value(smoothed_wz, limited_wz, alpha)
+    if target_wz == 0.0 and abs(smoothed_wz) < 0.18:
+        smoothed_wz = 0.0
 
     speed_scale = 1.0
     if offset_abs > 0.055 or heading_abs > 4.0:
-        speed_scale = 0.75
+        speed_scale = 0.68
     if offset_abs > 0.11 or heading_abs > 8.0:
-        speed_scale = 0.55
+        speed_scale = 0.45
     if offset_abs > 0.18 or heading_abs > 14.0:
         speed_scale = 0.45
     if recenter_mode:
         speed_scale = min(speed_scale, 0.65)
     if searching_forward:
-        speed_scale = max(speed_scale, 0.6)
+        speed_scale = min(speed_scale, 0.60)
+    if far_offline:
+        speed_scale = min(speed_scale, 0.35)
+    if abs(smoothed_wz) > 1.0:
+        speed_scale = min(speed_scale, 0.65)
+    if abs(smoothed_wz) > 2.0:
+        speed_scale = min(speed_scale, 0.45)
 
     vx_target = abs(cruise_vx) * speed_scale
-    min_track_vx = min(abs(cruise_vx), max(0.08, abs(cruise_vx) * 0.45))
+    min_track_vx = 0.0 if speed_scale <= 0.0 else min(abs(cruise_vx), max(0.05, abs(cruise_vx) * 0.30))
     vx_mag = max(vx_target, min_track_vx)
     vx = math.copysign(clamp(vx_mag, 0.0, args.max_vx), cruise_vx if abs(cruise_vx) > 1e-6 else 1.0)
 
@@ -843,16 +950,24 @@ def make_overlay(
     found: bool,
     infer_fps: float,
     target_center_offset_px: float = 0.0,
+    process_ms: float = 0.0,
+    frame_age_ms: float = 0.0,
+    command_stale: bool = False,
+    control_point: tuple[float, float] | None = None,
 ) -> np.ndarray:
     overlay = frame.copy()
     overlay = draw_extended_centerline(overlay, centerline)
     overlay = draw_vehicle_direction_line(overlay, target_center_offset_px)
+    if control_point is not None:
+        px = int(round(np.clip(control_point[0], 0, frame.shape[1] - 1)))
+        py = int(round(np.clip(control_point[1], 0, frame.shape[0] - 1)))
+        cv2.circle(overlay, (px, py), 6, (0, 165, 255), -1, cv2.LINE_AA)
 
     h, w = overlay.shape[:2]
     cv2.line(overlay, (0, h - 1), (w - 1, h - 1), (64, 64, 64), 1, cv2.LINE_AA)
 
-    status = "TRACK" if found else "LOST"
-    status_color = (0, 255, 0) if found else (0, 0, 255)
+    status = "STALE" if command_stale else ("TRACK" if found else "LOST")
+    status_color = (0, 165, 255) if command_stale else ((0, 255, 0) if found else (0, 0, 255))
     cv2.putText(
         overlay,
         status,
@@ -874,6 +989,17 @@ def make_overlay(
         cv2.FONT_HERSHEY_SIMPLEX,
         0.68,
         (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    latency = f"infer {process_ms:.0f}ms  age {frame_age_ms:.0f}ms"
+    cv2.putText(
+        overlay,
+        latency,
+        (18, 108),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        (0, 255, 255) if process_ms <= 220.0 else (0, 165, 255),
         2,
         cv2.LINE_AA,
     )
@@ -936,6 +1062,10 @@ def run_with_args(args: argparse.Namespace) -> int:
 
     capture = open_capture(args)
     writer: cv2.VideoWriter | None = None
+    frame_reader: LatestFrameReader | None = None
+    if is_camera_source(str(args.source)) and not bool(getattr(args, "no_latest_frame_reader", False)):
+        frame_reader = LatestFrameReader(capture)
+        frame_reader.start()
     body_cmd = BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
     steering_cmd = SteeringCommand(gear=args.gear, speed=0.0, angle=0.0)
     io_cmd = IOCommand(light_mode="free" if args.low_beam else "auto", low_beam=bool(args.low_beam))
@@ -948,6 +1078,7 @@ def run_with_args(args: argparse.Namespace) -> int:
             period_s=args.period_ms / 1000.0,
             initial_state=ControlState(body=body_cmd, steering=steering_cmd, io=io_cmd),
             startup_unlock_cycles=args.startup_unlock_cycles,
+            command_timeout_s=args.command_timeout_s,
         )
     ros_bridge: RosPublisherBridge | None = None
     if getattr(args, "ros_publish", False):
@@ -964,6 +1095,7 @@ def run_with_args(args: argparse.Namespace) -> int:
     filtered_heading_deg = 0.0
     stable_centerline: CenterlineResult | None = None
     lost_frames = 0
+    previous_offset_norm = 0.0
 
     try:
         if sender is not None:
@@ -983,7 +1115,11 @@ def run_with_args(args: argparse.Namespace) -> int:
                     time.sleep(wait_s)
                 next_deadline += min_interval
 
-            ok, frame = capture.read()
+            if frame_reader is not None:
+                ok, frame, frame_ts = frame_reader.read(timeout_s=1.0)
+            else:
+                ok, frame = capture.read()
+                frame_ts = time.perf_counter()
             if not ok or frame is None:
                 raise RuntimeError("camera stream ended or read failed")
             frame = flip_frame(frame, args.flip)
@@ -996,6 +1132,9 @@ def run_with_args(args: argparse.Namespace) -> int:
             if centerline.found:
                 stable_centerline = centerline
             process_done = time.perf_counter()
+            process_s = process_done - start_tick
+            frame_age_s = process_done - frame_ts
+            process_too_slow = args.max_process_s > 0.0 and process_s > args.max_process_s
 
             if last_loop_done > 0.0:
                 infer_fps = 1.0 / max(1e-6, process_done - last_loop_done)
@@ -1028,14 +1167,22 @@ def run_with_args(args: argparse.Namespace) -> int:
             steering_cmd = SteeringCommand(gear=effective_gear, speed=0.0, angle=0.0)
             io_cmd = IOCommand(light_mode="free" if effective_low_beam else "auto", low_beam=effective_low_beam)
 
-            if mode_enable and centerline.found and centerline.bottom is not None:
+            control_point = centerline_control_point(centerline, args)
+            if mode_enable and (not process_too_slow) and control_point is not None:
                 lost_frames = 0
                 target_x = target_center_x(width, args)
-                offset_px = float(centerline.bottom[0] - target_x)
+                offset_px = float(control_point[0] - target_x)
                 offset_norm = offset_px / max(1.0, width * 0.5)
                 heading_deg = compute_heading_deg(centerline)
                 filtered_offset_norm = smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                 filtered_heading_deg = smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
+                crossing_reset = (
+                    previous_offset_norm * filtered_offset_norm < 0.0
+                    and abs(filtered_offset_norm) < float(getattr(args, "crossing_reset_norm", 0.10))
+                )
+                if crossing_reset:
+                    smoothed_wz = 0.0
+                    filtered_heading_deg *= 0.35
                 body_cmd, smoothed_wz = compute_track_command(
                     offset_norm=filtered_offset_norm,
                     heading_deg=filtered_heading_deg,
@@ -1043,6 +1190,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                     smoothed_wz=smoothed_wz,
                     args=args,
                 )
+                previous_offset_norm = filtered_offset_norm
             else:
                 if mode_enable:
                     lost_frames += 1
@@ -1071,6 +1219,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                         "sent_body_vy": body_cmd.vy,
                         "sent_body_wz": body_cmd.wz,
                         "waiting_unlock": False,
+                        "command_stale": process_too_slow,
                     }
                 }
             elif sender is not None:
@@ -1079,6 +1228,8 @@ def run_with_args(args: argparse.Namespace) -> int:
             else:
                 feedback = {}
 
+            runtime_fb = feedback.get("_runtime", {})
+            command_stale = bool(runtime_fb.get("command_stale", False)) or process_too_slow
             overlay = make_overlay(
                 frame=frame,
                 mask=mask,
@@ -1090,6 +1241,10 @@ def run_with_args(args: argparse.Namespace) -> int:
                 found=centerline.found,
                 infer_fps=infer_fps,
                 target_center_offset_px=float(args.target_center_offset_px),
+                process_ms=process_s * 1000.0,
+                frame_age_ms=frame_age_s * 1000.0,
+                command_stale=command_stale,
+                control_point=control_point,
             )
 
             if ros_bridge is not None:
@@ -1106,11 +1261,10 @@ def run_with_args(args: argparse.Namespace) -> int:
                 if ok_publish:
                     ctrl_fb = feedback.get("ctrl_fb", {})
                     io_fb = feedback.get("io_fb", {})
-                    runtime_fb = feedback.get("_runtime", {})
                     ros_bridge.publish(
                         encoded_publish.tobytes(),
                         {
-                            "state": "TRACK" if centerline.found else "LOST",
+                            "state": "STALE" if command_stale else ("TRACK" if centerline.found else "LOST"),
                             "backend": backend,
                             "fps": f"{infer_fps:.1f}",
                             "offset_px": f"{offset_px:+.1f}",
@@ -1128,6 +1282,9 @@ def run_with_args(args: argparse.Namespace) -> int:
                             "fb_estop": str(io_fb.get("estop", "-")),
                             "fb_remote": str(io_fb.get("remote_control", "-")),
                             "lost_frames": str(lost_frames),
+                            "process_ms": f"{process_s * 1000.0:.0f}",
+                            "frame_age_ms": f"{frame_age_s * 1000.0:.0f}",
+                            "command_stale": str(command_stale),
                             "reverse": str(mode_reverse),
                             "drive_enable": str(mode_enable),
                         },
@@ -1159,6 +1316,8 @@ def run_with_args(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 130
     finally:
+        if frame_reader is not None:
+            frame_reader.stop()
         capture.release()
         if writer is not None:
             writer.release()

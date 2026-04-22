@@ -106,6 +106,7 @@ class BridgeNode:
                 io=IOCommand(light_mode="free" if args.low_beam else "auto", low_beam=bool(args.low_beam)),
             ),
             startup_unlock_cycles=args.startup_unlock_cycles,
+            command_timeout_s=args.cmd_timeout,
         )
         if not rospy.core.is_initialized():
             rospy.init_node("fwmini_can_bridge", anonymous=True, disable_signals=True)

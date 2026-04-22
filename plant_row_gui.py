@@ -200,19 +200,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
     parser.add_argument("--cruise-vx", type=float, default=0.20)
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=12.0)
+    parser.add_argument("--max-wz", type=float, default=3.0)
     parser.add_argument("--steer-sign", type=float, default=-1.0)
-    parser.add_argument("--kp-offset", type=float, default=30.0)
-    parser.add_argument("--kp-heading", type=float, default=0.28)
+    parser.add_argument("--kp-offset", type=float, default=10.0)
+    parser.add_argument("--kp-heading", type=float, default=0.12)
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
-    parser.add_argument("--low-pass", type=float, default=0.55)
-    parser.add_argument("--offset-filter-alpha", type=float, default=0.42)
-    parser.add_argument("--heading-filter-alpha", type=float, default=0.36)
+    parser.add_argument("--control-lookahead-ratio", type=float, default=0.55)
+    parser.add_argument("--crossing-reset-norm", type=float, default=0.10)
+    parser.add_argument("--low-pass", type=float, default=0.35)
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.30)
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.24)
     parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32)
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
+    parser.add_argument("--command-timeout-s", type=float, default=0.0)
+    parser.add_argument("--max-process-s", type=float, default=0.0)
+    parser.add_argument("--safety-stop-offset-norm", type=float, default=0.26)
+    parser.add_argument("--safety-stop-heading-deg", type=float, default=18.0)
+    parser.add_argument("--no-latest-frame-reader", action="store_true")
     parser.add_argument("--startup-unlock-cycles", type=int, default=8)
     parser.add_argument("--low-beam", action="store_true")
     parser.add_argument("--no-control", action="store_true", help="Show GUI only without sending vehicle control")
@@ -859,6 +866,10 @@ class PlantRowGUI:
             str(args.max_offset_norm),
             "--target-center-offset-px",
             str(args.target_center_offset_px),
+            "--control-lookahead-ratio",
+            str(args.control_lookahead_ratio),
+            "--crossing-reset-norm",
+            str(args.crossing_reset_norm),
             "--low-pass",
             str(args.low_pass),
             "--offset-filter-alpha",
@@ -871,6 +882,14 @@ class PlantRowGUI:
             str(args.centerline_max_jump_norm),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
+            "--command-timeout-s",
+            str(args.command_timeout_s),
+            "--max-process-s",
+            str(args.max_process_s),
+            "--safety-stop-offset-norm",
+            str(args.safety_stop_offset_norm),
+            "--safety-stop-heading-deg",
+            str(args.safety_stop_heading_deg),
             "--startup-unlock-cycles",
             str(args.startup_unlock_cycles),
             "--ros-control",
@@ -894,6 +913,8 @@ class PlantRowGUI:
             command.append("--low-beam")
         if args.no_control:
             command.append("--no-control")
+        if args.no_latest_frame_reader:
+            command.append("--no-latest-frame-reader")
         if args.debug:
             command.append("--debug")
         return command
@@ -914,6 +935,8 @@ class PlantRowGUI:
             str(args.gear),
             "--startup-unlock-cycles",
             str(args.startup_unlock_cycles),
+            "--cmd-timeout",
+            str(args.command_timeout_s),
             "--ros-cmd-vel-topic",
             str(self.args.ros_cmd_vel_topic),
             "--ros-drive-mode-topic",
@@ -1080,6 +1103,7 @@ class PlantRowGUI:
     def run_loop(self) -> None:
         args = self.runtime_args
         capture = None
+        frame_reader = None
         sender = None
         try:
             with self.latest_lock:
@@ -1087,6 +1111,9 @@ class PlantRowGUI:
             self.ensure_pipeline_ready()
             capture = runner.open_capture(args)
             self.capture = capture
+            if runner.is_camera_source(str(args.source)) and not bool(getattr(args, "no_latest_frame_reader", False)):
+                frame_reader = runner.LatestFrameReader(capture)
+                frame_reader.start()
 
             body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
             steering_cmd = runner.SteeringCommand(gear=args.gear, speed=0.0, angle=0.0)
@@ -1100,6 +1127,7 @@ class PlantRowGUI:
                     period_s=args.period_ms / 1000.0,
                     initial_state=runner.ControlState(body=body_cmd, steering=steering_cmd, io=io_cmd),
                     startup_unlock_cycles=args.startup_unlock_cycles,
+                    command_timeout_s=args.command_timeout_s,
                 )
                 sender.start()
                 sender.request_unlock()
@@ -1113,6 +1141,7 @@ class PlantRowGUI:
             filtered_heading_deg = 0.0
             stable_centerline = None
             lost_frames = 0
+            previous_offset_norm = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
 
@@ -1126,7 +1155,11 @@ class PlantRowGUI:
                         time.sleep(wait_s)
                     next_deadline += min_interval
 
-                ok, frame = capture.read()
+                if frame_reader is not None:
+                    ok, frame, frame_ts = frame_reader.read(timeout_s=1.0)
+                else:
+                    ok, frame = capture.read()
+                    frame_ts = time.perf_counter()
                 if not ok or frame is None:
                     raise RuntimeError("camera stream ended or read failed")
                 frame = runner.flip_frame(frame, args.flip)
@@ -1140,6 +1173,9 @@ class PlantRowGUI:
                 if centerline.found:
                     stable_centerline = centerline
                 process_done = time.perf_counter()
+                process_s = process_done - start_tick
+                frame_age_s = process_done - frame_ts
+                process_too_slow = args.max_process_s > 0.0 and process_s > args.max_process_s
 
                 if last_loop_done > 0.0:
                     infer_fps = 1.0 / max(1e-6, process_done - last_loop_done)
@@ -1156,15 +1192,23 @@ class PlantRowGUI:
                 if self.direction_mode == "reverse":
                     target_vx = -target_vx
 
-                if centerline.found and centerline.bottom is not None:
+                control_point = runner.centerline_control_point(centerline, args)
+                if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
                     target_x = runner.target_center_x(width, argparse.Namespace(target_center_offset_px=target_offset_px))
-                    offset_px = float(centerline.bottom[0] - target_x)
+                    offset_px = float(control_point[0] - target_x)
                     offset_norm = offset_px / max(1.0, width * 0.5)
                     heading_deg = runner.compute_heading_deg(centerline)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
+                    crossing_reset = (
+                        previous_offset_norm * filtered_offset_norm < 0.0
+                        and abs(filtered_offset_norm) < float(getattr(args, "crossing_reset_norm", 0.10))
+                    )
+                    if crossing_reset:
+                        smoothed_wz = 0.0
+                        filtered_heading_deg *= 0.35
                     body_cmd, smoothed_wz = runner.compute_track_command(
                         offset_norm=filtered_offset_norm,
                         heading_deg=filtered_heading_deg,
@@ -1172,6 +1216,7 @@ class PlantRowGUI:
                         smoothed_wz=smoothed_wz,
                         args=args,
                     )
+                    previous_offset_norm = filtered_offset_norm
                 else:
                     lost_frames += 1
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
@@ -1206,6 +1251,10 @@ class PlantRowGUI:
                         found=centerline.found,
                         infer_fps=infer_fps,
                         target_center_offset_px=self.current_target_center_offset_px(),
+                        process_ms=process_s * 1000.0,
+                        frame_age_ms=frame_age_s * 1000.0,
+                        command_stale=process_too_slow or bool(feedback.get("_runtime", {}).get("command_stale", False)),
+                        control_point=control_point,
                     )
                     preview = self.prepare_preview(
                         overlay,
@@ -1226,8 +1275,9 @@ class PlantRowGUI:
                     runtime_fb = feedback.get("_runtime", {})
                     if frame_b64 is not None:
                         self.last_frame_b64 = frame_b64
+                    command_stale = process_too_slow or bool(runtime_fb.get("command_stale", False))
                     self.latest_status = {
-                        "state": "TRACK" if centerline.found else "LOST",
+                        "state": "STALE" if command_stale else ("TRACK" if centerline.found else "LOST"),
                         "backend": self.backend,
                         "fps": f"{infer_fps:.1f}",
                         "offset_px": f"{offset_px:+.1f}",
@@ -1251,8 +1301,11 @@ class PlantRowGUI:
                         "fb_estop": str(io_fb.get("estop", "-")),
                         "fb_remote": str(io_fb.get("remote_control", "-")),
                         "drive_enable": "True",
-                        "cmd_age": "0.00",
+                        "cmd_age": f"{float(runtime_fb.get('command_age_s', 0.0)):.2f}",
                         "lost_frames": str(lost_frames),
+                        "process_ms": f"{process_s * 1000.0:.0f}",
+                        "frame_age_ms": f"{frame_age_s * 1000.0:.0f}",
+                        "command_stale": str(command_stale),
                     }
                     self.latest_status["summary"] = self.build_summary_text(self.latest_status)
                 last_loop_done = time.perf_counter()
@@ -1264,6 +1317,8 @@ class PlantRowGUI:
             log_runtime(f"GUI run_loop error: {exc!r}")
             self.worker_error = str(exc)
         finally:
+            if frame_reader is not None:
+                frame_reader.stop()
             if capture is not None:
                 capture.release()
             self.capture = None
