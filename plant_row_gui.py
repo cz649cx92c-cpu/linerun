@@ -207,13 +207,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
-    parser.add_argument("--control-lookahead-ratio", type=float, default=0.70)
-    parser.add_argument("--crossing-reset-norm", type=float, default=0.12)
+    parser.add_argument("--vehicle-direction-angle-deg", type=float, default=0.0)
+    parser.add_argument("--control-lookahead-ratio", type=float, default=0.78)
+    parser.add_argument("--control-point-near-y-ratio", type=float, default=0.75)
+    parser.add_argument("--control-point-far-y-ratio", type=float, default=0.50)
+    parser.add_argument("--control-point-angle-small-deg", type=float, default=3.0)
+    parser.add_argument("--control-point-angle-large-deg", type=float, default=12.0)
+    parser.add_argument("--crossing-reset-norm", type=float, default=0.16)
     parser.add_argument("--low-pass", type=float, default=0.35)
     parser.add_argument("--offset-filter-alpha", type=float, default=0.30)
     parser.add_argument("--heading-filter-alpha", type=float, default=0.24)
     parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32)
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
+    parser.add_argument("--forward-large-offset-norm", type=float, default=0.10)
+    parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
+    parser.add_argument("--forward-large-turn-boost", type=float, default=0.65)
+    parser.add_argument("--forward-small-turn-scale", type=float, default=0.55)
+    parser.add_argument("--forward-precenter-norm", type=float, default=0.075)
+    parser.add_argument("--forward-precenter-damping", type=float, default=0.68)
+    parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08)
+    parser.add_argument("--forward-speed-turn-exponent", type=float, default=0.65)
+    parser.add_argument("--forward-speed-turn-min-scale", type=float, default=0.65)
+    parser.add_argument("--forward-speed-turn-max-scale", type=float, default=1.25)
+    parser.add_argument("--forward-error-slow-vx", type=float, default=0.05)
+    parser.add_argument("--forward-error-slow-offset-start-norm", type=float, default=0.045)
+    parser.add_argument("--forward-error-slow-offset-full-norm", type=float, default=0.12)
+    parser.add_argument("--forward-error-slow-heading-start-deg", type=float, default=3.0)
+    parser.add_argument("--forward-error-slow-heading-full-deg", type=float, default=9.0)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -240,9 +260,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse-turn-scale", type=float, default=0.8)
     parser.add_argument("--reverse-kp-offset", type=float, default=9.0)
     parser.add_argument("--reverse-kp-heading", type=float, default=0.08)
-    parser.add_argument("--reverse-max-wz", type=float, default=1.5)
-    parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.45)
+    parser.add_argument("--reverse-max-wz", type=float, default=2.0)
+    parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.62)
     parser.add_argument("--reverse-crossing-reset-norm", type=float, default=0.15)
+    parser.add_argument("--reverse-side-avoid-gain", type=float, default=2.2)
+    parser.add_argument("--reverse-side-avoid-deadband", type=float, default=0.04)
+    parser.add_argument("--reverse-side-avoid-max", type=float, default=1.2)
+    parser.add_argument("--reverse-near-gain", type=float, default=1.4)
+    parser.add_argument("--reverse-near-ratio", type=float, default=0.06)
+    parser.add_argument("--reverse-near-max", type=float, default=0.30)
+    parser.add_argument("--reverse-heading-turn-gain", type=float, default=0.055)
     parser.add_argument("--debug", action="store_true")
     return parser.parse_args()
 
@@ -577,14 +604,35 @@ class PlantRowGUI:
         except Exception:
             self.forward_target_center_offset_px = float(self.args.target_center_offset_px)
         try:
-            saved_reverse_offset = float(self.saved_config.get("reverse_target_center_offset_px", str(-self.forward_target_center_offset_px)))
+            saved_reverse_offset = float(self.saved_config.get("reverse_target_center_offset_px", str(self.forward_target_center_offset_px)))
         except Exception:
-            saved_reverse_offset = -self.forward_target_center_offset_px
+            saved_reverse_offset = self.forward_target_center_offset_px
         self.reverse_target_center_offset_px = saved_reverse_offset
         if self.direction_mode == "reverse":
             saved_offset = f"{self.reverse_target_center_offset_px:.0f}"
         self.target_center_offset_var = tk.StringVar(value=str(saved_offset))
         self._add_labeled_entry(drive, "Line offset px", self.target_center_offset_var)
+        saved_forward_angle = self.saved_config.get(
+            "forward_vehicle_direction_angle_deg",
+            self.saved_config.get("vehicle_direction_angle_deg", f"{self.args.vehicle_direction_angle_deg:.1f}"),
+        )
+        try:
+            self.forward_vehicle_direction_angle_deg = float(saved_forward_angle)
+        except Exception:
+            self.forward_vehicle_direction_angle_deg = float(self.args.vehicle_direction_angle_deg)
+        try:
+            saved_reverse_angle = float(
+                self.saved_config.get("reverse_vehicle_direction_angle_deg", str(self.forward_vehicle_direction_angle_deg))
+            )
+        except Exception:
+            saved_reverse_angle = self.forward_vehicle_direction_angle_deg
+        self.reverse_vehicle_direction_angle_deg = saved_reverse_angle
+        if self.direction_mode == "reverse":
+            saved_direction_angle = f"{self.reverse_vehicle_direction_angle_deg:.1f}"
+        else:
+            saved_direction_angle = f"{self.forward_vehicle_direction_angle_deg:.1f}"
+        self.vehicle_direction_angle_var = tk.StringVar(value=str(saved_direction_angle))
+        self._add_labeled_entry(drive, "Direction angle deg", self.vehicle_direction_angle_var)
         offset_buttons = ttk.Frame(drive)
         offset_buttons.pack(fill=tk.X, padx=8, pady=(0, 4))
         ttk.Button(offset_buttons, text="Left -10", command=lambda: self.adjust_target_center_offset(-10.0)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
@@ -715,20 +763,22 @@ class PlantRowGUI:
 
     def set_direction(self, direction: str) -> None:
         current_offset = self.current_target_center_offset_px()
+        current_angle = self.current_vehicle_direction_angle_deg()
         if self.direction_mode == "reverse":
             self.reverse_target_center_offset_px = current_offset
+            self.reverse_vehicle_direction_angle_deg = current_angle
         else:
             self.forward_target_center_offset_px = current_offset
+            self.forward_vehicle_direction_angle_deg = current_angle
         self.direction_mode = "reverse" if direction == "reverse" else "forward"
         if self.direction_mode == "reverse":
-            if abs(self.reverse_target_center_offset_px + self.forward_target_center_offset_px) < 1e-6:
-                next_offset = self.reverse_target_center_offset_px
-            else:
-                next_offset = -self.forward_target_center_offset_px
-                self.reverse_target_center_offset_px = next_offset
+            next_offset = self.reverse_target_center_offset_px
+            next_angle = self.reverse_vehicle_direction_angle_deg
         else:
             next_offset = self.forward_target_center_offset_px
+            next_angle = self.forward_vehicle_direction_angle_deg
         self.target_center_offset_var.set(f"{next_offset:.0f}")
+        self.vehicle_direction_angle_var.set(f"{next_angle:.1f}")
         self.update_direction_ui()
         if self.args.topic_control:
             self.publish_drive_mode()
@@ -753,6 +803,19 @@ class PlantRowGUI:
         except Exception:
             return float(self.args.target_center_offset_px)
 
+    def current_vehicle_direction_angle_deg(self) -> float:
+        try:
+            return float(self.vehicle_direction_angle_var.get().strip())
+        except Exception:
+            return float(self.args.vehicle_direction_angle_deg)
+
+    def sync_current_direction_angle(self) -> None:
+        angle = self.current_vehicle_direction_angle_deg()
+        if self.direction_mode == "reverse":
+            self.reverse_vehicle_direction_angle_deg = angle
+        else:
+            self.forward_vehicle_direction_angle_deg = angle
+
     def set_target_center_offset(self, value: float) -> None:
         self.target_center_offset_var.set(f"{float(value):.0f}")
         if self.direction_mode == "reverse":
@@ -765,12 +828,14 @@ class PlantRowGUI:
         self.set_target_center_offset(self.current_target_center_offset_px() + float(delta))
 
     def build_drive_mode_payload(self, enable: bool | None = None) -> dict[str, object]:
+        self.sync_current_direction_angle()
         return {
             "enable": bool(enable) if enable is not None else True,
             "reverse": self.direction_mode == "reverse",
             "cruise_vx": self.current_cruise_vx(),
             "gear": self.args.gear,
             "low_beam": bool(self.args.low_beam),
+            "vehicle_direction_angle_deg": self.current_vehicle_direction_angle_deg(),
         }
 
     def publish_drive_mode(self, enable: bool | None = None) -> None:
@@ -825,6 +890,7 @@ class PlantRowGUI:
             self.camera_fps_var.set(fps_values[0])
 
     def build_runtime_args(self) -> argparse.Namespace:
+        self.sync_current_direction_angle()
         args = copy.deepcopy(self.args)
         args.source = normalize_device_path(self.source_var.get().strip() or self.args.source)
         args.channel = self.channel_var.get().strip() or self.args.channel
@@ -838,6 +904,7 @@ class PlantRowGUI:
         args.max_fps = float(self.infer_fps_var.get().strip())
         args.cruise_vx = self.current_cruise_vx()
         args.target_center_offset_px = self.current_target_center_offset_px()
+        args.vehicle_direction_angle_deg = self.current_vehicle_direction_angle_deg()
         return args
 
     def build_runner_command(self, args: argparse.Namespace) -> list[str]:
@@ -907,8 +974,18 @@ class PlantRowGUI:
             str(args.max_offset_norm),
             "--target-center-offset-px",
             str(args.target_center_offset_px),
+            "--vehicle-direction-angle-deg",
+            str(args.vehicle_direction_angle_deg),
             "--control-lookahead-ratio",
             str(args.control_lookahead_ratio),
+            "--control-point-near-y-ratio",
+            str(args.control_point_near_y_ratio),
+            "--control-point-far-y-ratio",
+            str(args.control_point_far_y_ratio),
+            "--control-point-angle-small-deg",
+            str(args.control_point_angle_small_deg),
+            "--control-point-angle-large-deg",
+            str(args.control_point_angle_large_deg),
             "--crossing-reset-norm",
             str(args.crossing_reset_norm),
             "--low-pass",
@@ -921,6 +998,36 @@ class PlantRowGUI:
             str(args.centerline_stabilize_alpha),
             "--centerline-max-jump-norm",
             str(args.centerline_max_jump_norm),
+            "--forward-large-offset-norm",
+            str(args.forward_large_offset_norm),
+            "--forward-small-offset-norm",
+            str(args.forward_small_offset_norm),
+            "--forward-large-turn-boost",
+            str(args.forward_large_turn_boost),
+            "--forward-small-turn-scale",
+            str(args.forward_small_turn_scale),
+            "--forward-precenter-norm",
+            str(args.forward_precenter_norm),
+            "--forward-precenter-damping",
+            str(args.forward_precenter_damping),
+            "--forward-speed-turn-reference-vx",
+            str(args.forward_speed_turn_reference_vx),
+            "--forward-speed-turn-exponent",
+            str(args.forward_speed_turn_exponent),
+            "--forward-speed-turn-min-scale",
+            str(args.forward_speed_turn_min_scale),
+            "--forward-speed-turn-max-scale",
+            str(args.forward_speed_turn_max_scale),
+            "--forward-error-slow-vx",
+            str(args.forward_error_slow_vx),
+            "--forward-error-slow-offset-start-norm",
+            str(args.forward_error_slow_offset_start_norm),
+            "--forward-error-slow-offset-full-norm",
+            str(args.forward_error_slow_offset_full_norm),
+            "--forward-error-slow-heading-start-deg",
+            str(args.forward_error_slow_heading_start_deg),
+            "--forward-error-slow-heading-full-deg",
+            str(args.forward_error_slow_heading_full_deg),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -947,6 +1054,20 @@ class PlantRowGUI:
             str(args.reverse_control_lookahead_ratio),
             "--reverse-crossing-reset-norm",
             str(args.reverse_crossing_reset_norm),
+            "--reverse-side-avoid-gain",
+            str(args.reverse_side_avoid_gain),
+            "--reverse-side-avoid-deadband",
+            str(args.reverse_side_avoid_deadband),
+            "--reverse-side-avoid-max",
+            str(args.reverse_side_avoid_max),
+            "--reverse-near-gain",
+            str(args.reverse_near_gain),
+            "--reverse-near-ratio",
+            str(args.reverse_near_ratio),
+            "--reverse-near-max",
+            str(args.reverse_near_max),
+            "--reverse-heading-turn-gain",
+            str(args.reverse_heading_turn_gain),
             "--startup-unlock-cycles",
             str(args.startup_unlock_cycles),
             "--ros-control",
@@ -1023,6 +1144,7 @@ class PlantRowGUI:
         return env
 
     def persist_current_settings(self) -> None:
+        self.sync_current_direction_angle()
         config = {
             "source": normalize_device_path(self.source_var.get().strip() or self.args.source),
             "channel": self.channel_var.get().strip(),
@@ -1034,8 +1156,11 @@ class PlantRowGUI:
             "max_fps": self.infer_fps_var.get().strip(),
             "cruise_vx": self.cruise_vx_var.get().strip(),
             "target_center_offset_px": self.target_center_offset_var.get().strip(),
+            "vehicle_direction_angle_deg": self.vehicle_direction_angle_var.get().strip(),
             "forward_target_center_offset_px": f"{float(self.forward_target_center_offset_px):.0f}",
             "reverse_target_center_offset_px": f"{float(self.reverse_target_center_offset_px):.0f}",
+            "forward_vehicle_direction_angle_deg": f"{float(self.forward_vehicle_direction_angle_deg):.1f}",
+            "reverse_vehicle_direction_angle_deg": f"{float(self.reverse_vehicle_direction_angle_deg):.1f}",
             "direction": self.direction_mode,
         }
         try:
@@ -1252,11 +1377,14 @@ class PlantRowGUI:
                     target_vx = -target_vx
                 control_args = runner.control_args_for_direction(args, self.direction_mode == "reverse")
 
-                control_point = runner.centerline_control_point(centerline, control_args)
+                control_point = runner.centerline_control_point(centerline, control_args, image_height=mask.shape[0])
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
-                    target_x = runner.target_center_x(width, argparse.Namespace(target_center_offset_px=target_offset_px))
+                    target_x = runner.target_center_x(
+                        width,
+                        argparse.Namespace(target_center_offset_px=target_offset_px),
+                    )
                     offset_px = float(control_point[0] - target_x)
                     offset_norm = offset_px / max(1.0, width * 0.5)
                     heading_deg = runner.compute_heading_deg(centerline)
@@ -1266,9 +1394,22 @@ class PlantRowGUI:
                         previous_offset_norm * filtered_offset_norm < 0.0
                         and abs(filtered_offset_norm) < float(getattr(control_args, "crossing_reset_norm", 0.10))
                     )
+                    precenter_reset = (
+                        self.direction_mode != "reverse"
+                        and abs(filtered_offset_norm) < float(getattr(args, "forward_precenter_norm", 0.075))
+                        and abs(filtered_offset_norm) < abs(previous_offset_norm)
+                        and previous_offset_norm * filtered_offset_norm > 0.0
+                    )
                     if crossing_reset:
                         smoothed_wz = 0.0
                         filtered_heading_deg *= 0.35
+                    elif precenter_reset:
+                        smoothed_wz = runner.smooth_value(
+                            smoothed_wz,
+                            0.0,
+                            float(runner.clamp(getattr(args, "forward_precenter_damping", 0.68), 0.0, 1.0)),
+                        )
+                        filtered_heading_deg *= 0.55
                     body_cmd, smoothed_wz = runner.compute_track_command(
                         offset_norm=filtered_offset_norm,
                         heading_deg=filtered_heading_deg,
@@ -1277,6 +1418,14 @@ class PlantRowGUI:
                         args=control_args,
                     )
                     if target_vx < 0.0:
+                        body_cmd = runner.apply_reverse_near_correction(
+                            body_cmd,
+                            centerline,
+                            width,
+                            target_offset_px,
+                            args,
+                        )
+                        body_cmd = runner.apply_reverse_side_avoidance(body_cmd, centerline, control_point, width, args)
                         body_cmd.wz *= float(args.reverse_wz_sign)
                         body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
                     previous_offset_norm = filtered_offset_norm
@@ -1317,6 +1466,7 @@ class PlantRowGUI:
                         found=centerline.found,
                         infer_fps=infer_fps,
                         target_center_offset_px=self.current_target_center_offset_px(),
+                        vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
                         process_ms=process_s * 1000.0,
                         frame_age_ms=frame_age_s * 1000.0,
                         command_stale=process_too_slow or bool(feedback.get("_runtime", {}).get("command_stale", False)),

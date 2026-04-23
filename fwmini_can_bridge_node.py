@@ -164,7 +164,9 @@ class BridgeNode:
                         wz=self._cmd_vel.wz,
                     )
                     last_cmd_ts = self._last_cmd_ts
-                if (not mode.get("enable", False)) or (now - last_cmd_ts) > float(self.args.cmd_timeout):
+                cmd_timeout = max(0.0, float(self.args.cmd_timeout))
+                cmd_timed_out = cmd_timeout > 0.0 and (now - last_cmd_ts) > cmd_timeout
+                if (not mode.get("enable", False)) or cmd_timed_out:
                     cmd = BodyCommand(gear=str(mode.get("gear") or self.args.gear), vx=0.0, vy=0.0, wz=0.0)
                 io_cmd = IOCommand(
                     light_mode="free" if bool(mode.get("low_beam", False)) else "auto",
