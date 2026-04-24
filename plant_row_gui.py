@@ -185,8 +185,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mask-thres", type=float, default=0.5)
     parser.add_argument("--center-width-ratio", type=float, default=1.0)
     parser.add_argument("--bottom-ratio", type=float, default=0.6)
-    parser.add_argument("--max-fps", type=float, default=8.0)
-    parser.add_argument("--cv-threads", type=int, default=1)
+    parser.add_argument("--max-fps", type=float, default=9.0)
+    parser.add_argument("--cv-threads", type=int, default=8)
     parser.add_argument("--npu-cores", default="0_1_2", choices=["auto", "0", "1", "2", "0_1", "1_2", "0_1_2"])
     parser.add_argument("--camera-width", type=int, default=1280)
     parser.add_argument("--camera-height", type=int, default=720)
@@ -200,17 +200,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gear", choices=["neutral", "4t4d"], default="4t4d")
     parser.add_argument("--cruise-vx", type=float, default=0.08)
     parser.add_argument("--max-vx", type=float, default=0.35)
-    parser.add_argument("--max-wz", type=float, default=2.0)
+    parser.add_argument("--max-wz", type=float, default=1.6)
     parser.add_argument("--steer-sign", type=float, default=-1.0)
-    parser.add_argument("--kp-offset", type=float, default=8.0)
-    parser.add_argument("--kp-heading", type=float, default=0.10)
+    parser.add_argument("--kp-offset", type=float, default=7.0)
+    parser.add_argument("--kp-heading", type=float, default=0.08)
     parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
     parser.add_argument("--vehicle-direction-angle-deg", type=float, default=0.0)
     parser.add_argument("--control-lookahead-ratio", type=float, default=0.78)
-    parser.add_argument("--control-point-near-y-ratio", type=float, default=0.75)
-    parser.add_argument("--control-point-far-y-ratio", type=float, default=0.50)
+    parser.add_argument("--control-point-near-y-ratio", type=float, default=0.65)
+    parser.add_argument("--control-point-far-y-ratio", type=float, default=0.65)
     parser.add_argument("--control-point-angle-small-deg", type=float, default=3.0)
     parser.add_argument("--control-point-angle-large-deg", type=float, default=12.0)
     parser.add_argument("--crossing-reset-norm", type=float, default=0.16)
@@ -221,10 +221,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
     parser.add_argument("--forward-large-offset-norm", type=float, default=0.10)
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
-    parser.add_argument("--forward-large-turn-boost", type=float, default=0.65)
-    parser.add_argument("--forward-small-turn-scale", type=float, default=0.55)
-    parser.add_argument("--forward-precenter-norm", type=float, default=0.075)
-    parser.add_argument("--forward-precenter-damping", type=float, default=0.68)
+    parser.add_argument("--forward-large-turn-boost", type=float, default=0.35)
+    parser.add_argument("--forward-small-turn-scale", type=float, default=0.35)
+    parser.add_argument("--forward-precenter-norm", type=float, default=0.12)
+    parser.add_argument("--forward-precenter-damping", type=float, default=0.92)
     parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08)
     parser.add_argument("--forward-speed-turn-exponent", type=float, default=0.65)
     parser.add_argument("--forward-speed-turn-min-scale", type=float, default=0.65)
@@ -234,6 +234,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-error-slow-offset-full-norm", type=float, default=0.12)
     parser.add_argument("--forward-error-slow-heading-start-deg", type=float, default=3.0)
     parser.add_argument("--forward-error-slow-heading-full-deg", type=float, default=9.0)
+    parser.add_argument("--forward-align-heading-start-deg", type=float, default=5.0)
+    parser.add_argument("--forward-align-heading-full-deg", type=float, default=10.0)
+    parser.add_argument("--forward-align-max-wz", type=float, default=0.85)
+    parser.add_argument("--forward-align-speed-scale", type=float, default=0.28)
+    parser.add_argument("--forward-prediction-enable", action="store_true", default=True)
+    parser.add_argument("--forward-prediction-process-gain", type=float, default=0.10)
+    parser.add_argument("--forward-prediction-max-lead-s", type=float, default=0.08)
+    parser.add_argument("--forward-prediction-offset-gain", type=float, default=0.18)
+    parser.add_argument("--forward-prediction-heading-gain", type=float, default=0.16)
+    parser.add_argument("--forward-prediction-offset-limit-norm", type=float, default=0.008)
+    parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -1028,6 +1039,26 @@ class PlantRowGUI:
             str(args.forward_error_slow_heading_start_deg),
             "--forward-error-slow-heading-full-deg",
             str(args.forward_error_slow_heading_full_deg),
+            "--forward-align-heading-start-deg",
+            str(args.forward_align_heading_start_deg),
+            "--forward-align-heading-full-deg",
+            str(args.forward_align_heading_full_deg),
+            "--forward-align-max-wz",
+            str(args.forward_align_max_wz),
+            "--forward-align-speed-scale",
+            str(args.forward_align_speed_scale),
+            "--forward-prediction-process-gain",
+            str(args.forward_prediction_process_gain),
+            "--forward-prediction-max-lead-s",
+            str(args.forward_prediction_max_lead_s),
+            "--forward-prediction-offset-gain",
+            str(args.forward_prediction_offset_gain),
+            "--forward-prediction-heading-gain",
+            str(args.forward_prediction_heading_gain),
+            "--forward-prediction-offset-limit-norm",
+            str(args.forward_prediction_offset_limit_norm),
+            "--forward-prediction-heading-limit-deg",
+            str(args.forward_prediction_heading_limit_deg),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -1323,11 +1354,14 @@ class PlantRowGUI:
             smoothed_wz = 0.0
             filtered_offset_norm = 0.0
             filtered_heading_deg = 0.0
+            previous_heading_deg = 0.0
             stable_centerline = None
             lost_frames = 0
             previous_offset_norm = 0.0
+            previous_control_ts = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
+            last_timing_log_ts = 0.0
 
             while not self.stop_event.is_set():
                 if min_interval > 0.0:
@@ -1360,6 +1394,22 @@ class PlantRowGUI:
                 process_s = process_done - start_tick
                 frame_age_s = process_done - frame_ts
                 process_too_slow = args.max_process_s > 0.0 and process_s > args.max_process_s
+                timings_ms = getattr(result, "timings_ms", {}) or {}
+                timing_detail = (
+                    f"pre {float(timings_ms.get('preprocess', 0.0)):.0f} "
+                    f"ses {float(timings_ms.get('session', 0.0)):.0f} "
+                    f"post {float(timings_ms.get('postprocess', 0.0)):.0f}"
+                )
+                if process_done - last_timing_log_ts >= 1.0:
+                    log_runtime(
+                        "timing "
+                        f"fps={1.0 / max(1e-6, process_s):.1f} "
+                        f"total_ms={process_s * 1000.0:.0f} "
+                        f"{timing_detail} "
+                        f"age_ms={frame_age_s * 1000.0:.0f} "
+                        f"cv_threads={cv2.getNumThreads()}"
+                    )
+                    last_timing_log_ts = process_done
 
                 if last_loop_done > 0.0:
                     infer_fps = 1.0 / max(1e-6, process_done - last_loop_done)
@@ -1404,15 +1454,22 @@ class PlantRowGUI:
                         smoothed_wz = 0.0
                         filtered_heading_deg *= 0.35
                     elif precenter_reset:
-                        smoothed_wz = runner.smooth_value(
-                            smoothed_wz,
-                            0.0,
-                            float(runner.clamp(getattr(args, "forward_precenter_damping", 0.68), 0.0, 1.0)),
-                        )
-                        filtered_heading_deg *= 0.55
+                        smoothed_wz = 0.0
+                        filtered_heading_deg *= 0.25
+                    predict_dt_s = process_done - previous_control_ts if previous_control_ts > 0.0 else max(process_s, 1e-3)
+                    control_offset_norm, control_heading_deg = runner.predict_track_state(
+                        filtered_offset_norm,
+                        filtered_heading_deg,
+                        previous_offset_norm,
+                        previous_heading_deg,
+                        predict_dt_s,
+                        frame_age_s,
+                        process_s,
+                        control_args,
+                    )
                     body_cmd, smoothed_wz = runner.compute_track_command(
-                        offset_norm=filtered_offset_norm,
-                        heading_deg=filtered_heading_deg,
+                        offset_norm=control_offset_norm,
+                        heading_deg=control_heading_deg,
                         cruise_vx=target_vx,
                         smoothed_wz=smoothed_wz,
                         args=control_args,
@@ -1429,6 +1486,8 @@ class PlantRowGUI:
                         body_cmd.wz *= float(args.reverse_wz_sign)
                         body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
                     previous_offset_norm = filtered_offset_norm
+                    previous_heading_deg = filtered_heading_deg
+                    previous_control_ts = process_done
                 else:
                     lost_frames += 1
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
@@ -1469,6 +1528,7 @@ class PlantRowGUI:
                         vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
                         process_ms=process_s * 1000.0,
                         frame_age_ms=frame_age_s * 1000.0,
+                        timing_detail=timing_detail,
                         command_stale=process_too_slow or bool(feedback.get("_runtime", {}).get("command_stale", False)),
                         control_point=control_point,
                     )
