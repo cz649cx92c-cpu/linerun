@@ -274,6 +274,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.4)
     parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.46)
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4)
+    parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022)
+    parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0)
+    parser.add_argument("--forward-exit-min-wz", type=float, default=0.12)
+    parser.add_argument("--forward-exit-max-wz", type=float, default=0.28)
+    parser.add_argument("--forward-speed20-start-vx", type=float, default=0.19)
+    parser.add_argument("--forward-speed20-full-vx", type=float, default=0.20)
+    parser.add_argument("--forward-speed20-drift-scale", type=float, default=1.00)
+    parser.add_argument("--forward-speed20-max-step", type=float, default=0.24)
+    parser.add_argument("--forward-speed20-low-pass", type=float, default=0.36)
+    parser.add_argument("--forward-speed20-precenter-norm", type=float, default=0.070)
+    parser.add_argument("--forward-speed20-precenter-damping", type=float, default=0.30)
+    parser.add_argument("--forward-large-turn-counter-enable", action="store_true", default=True)
+    parser.add_argument("--forward-large-turn-counter-heading-start-deg", type=float, default=10.0)
+    parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5)
+    parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22)
+    parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75)
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=3.0)
+    parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0)
+    parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.035)
+    parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00)
+    parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.50)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -1144,6 +1165,46 @@ class PlantRowGUI:
             str(args.forward_heading_drift_lead_s),
             "--forward-heading-drift-limit-deg",
             str(args.forward_heading_drift_limit_deg),
+            "--forward-exit-offset-start-norm",
+            str(args.forward_exit_offset_start_norm),
+            "--forward-exit-heading-max-deg",
+            str(args.forward_exit_heading_max_deg),
+            "--forward-exit-min-wz",
+            str(args.forward_exit_min_wz),
+            "--forward-exit-max-wz",
+            str(args.forward_exit_max_wz),
+            "--forward-speed20-start-vx",
+            str(args.forward_speed20_start_vx),
+            "--forward-speed20-full-vx",
+            str(args.forward_speed20_full_vx),
+            "--forward-speed20-drift-scale",
+            str(args.forward_speed20_drift_scale),
+            "--forward-speed20-max-step",
+            str(args.forward_speed20_max_step),
+            "--forward-speed20-low-pass",
+            str(args.forward_speed20_low_pass),
+            "--forward-speed20-precenter-norm",
+            str(args.forward_speed20_precenter_norm),
+            "--forward-speed20-precenter-damping",
+            str(args.forward_speed20_precenter_damping),
+            "--forward-large-turn-counter-heading-start-deg",
+            str(args.forward_large_turn_counter_heading_start_deg),
+            "--forward-large-turn-counter-heading-scale",
+            str(args.forward_large_turn_counter_heading_scale),
+            "--forward-large-turn-counter-min-wz",
+            str(args.forward_large_turn_counter_min_wz),
+            "--forward-large-turn-counter-max-wz",
+            str(args.forward_large_turn_counter_max_wz),
+            "--forward-speed20-heading-start-deg",
+            str(args.forward_speed20_heading_start_deg),
+            "--forward-speed20-heading-full-deg",
+            str(args.forward_speed20_heading_full_deg),
+            "--forward-speed20-heading-wz-per-deg",
+            str(args.forward_speed20_heading_wz_per_deg),
+            "--forward-speed20-heading-min-wz",
+            str(args.forward_speed20_heading_min_wz),
+            "--forward-speed20-heading-max-wz",
+            str(args.forward_speed20_heading_max_wz),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -1207,6 +1268,8 @@ class PlantRowGUI:
             command.append("--low-beam")
         if args.no_control:
             command.append("--no-control")
+        if args.forward_large_turn_counter_enable:
+            command.append("--forward-large-turn-counter-enable")
         if args.no_forward_drift_correction:
             command.append("--no-forward-drift-correction")
         if args.no_latest_frame_reader:
@@ -1597,6 +1660,7 @@ class PlantRowGUI:
                         cruise_vx=target_vx,
                         smoothed_wz=smoothed_wz,
                         args=control_args,
+                        previous_offset_norm=previous_offset_norm,
                     )
                     if target_vx < 0.0:
                         body_cmd = runner.apply_reverse_near_correction(
