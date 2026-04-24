@@ -15,6 +15,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+from typing import Any
 
 import cv2
 
@@ -219,12 +220,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heading-filter-alpha", type=float, default=0.24)
     parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32)
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
+    parser.add_argument("--low-latency-control", action="store_true")
+    parser.add_argument("--latency-speed-guard-start-s", type=float, default=0.16)
+    parser.add_argument("--latency-speed-guard-full-s", type=float, default=0.34)
+    parser.add_argument("--latency-speed-guard-min-scale", type=float, default=0.35)
+    parser.add_argument("--latency-stop-age-s", type=float, default=0.0)
     parser.add_argument("--forward-large-offset-norm", type=float, default=0.10)
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35)
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35)
     parser.add_argument("--forward-precenter-norm", type=float, default=0.12)
     parser.add_argument("--forward-precenter-damping", type=float, default=0.92)
+    parser.add_argument("--forward-speed-lookahead-start-vx", type=float, default=0.10)
+    parser.add_argument("--forward-speed-lookahead-full-vx", type=float, default=0.16)
+    parser.add_argument("--forward-speed-lookahead-y-ratio", type=float, default=0.56)
+    parser.add_argument("--forward-offset-turn-gain-start-norm", type=float, default=0.035)
+    parser.add_argument("--forward-offset-turn-gain-full-norm", type=float, default=0.12)
+    parser.add_argument("--forward-offset-turn-gain-max", type=float, default=1.20)
     parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08)
     parser.add_argument("--forward-speed-turn-exponent", type=float, default=0.65)
     parser.add_argument("--forward-speed-turn-min-scale", type=float, default=0.65)
@@ -234,6 +246,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-error-slow-offset-full-norm", type=float, default=0.12)
     parser.add_argument("--forward-error-slow-heading-start-deg", type=float, default=3.0)
     parser.add_argument("--forward-error-slow-heading-full-deg", type=float, default=9.0)
+    parser.add_argument("--forward-speed-recover-hold-s", type=float, default=0.55)
+    parser.add_argument("--forward-speed-recover-scale", type=float, default=0.45)
+    parser.add_argument("--forward-speed-recover-wz-dps", type=float, default=0.38)
+    parser.add_argument("--forward-speed-recover-heading-deg", type=float, default=3.2)
+    parser.add_argument("--forward-speed-recover-offset-norm", type=float, default=0.055)
     parser.add_argument("--forward-align-heading-start-deg", type=float, default=5.0)
     parser.add_argument("--forward-align-heading-full-deg", type=float, default=10.0)
     parser.add_argument("--forward-align-max-wz", type=float, default=0.85)
@@ -245,6 +262,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-gain", type=float, default=0.16)
     parser.add_argument("--forward-prediction-offset-limit-norm", type=float, default=0.008)
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8)
+    parser.add_argument("--no-wheel-odom", action="store_true")
+    parser.add_argument("--wheel-odom-process-gain", type=float, default=0.20)
+    parser.add_argument("--wheel-odom-max-lead-s", type=float, default=0.25)
+    parser.add_argument("--wheel-odom-forward-px-per-m", type=float, default=420.0)
+    parser.add_argument("--wheel-odom-forward-max-px", type=float, default=36.0)
+    parser.add_argument("--wheel-odom-min-speed-mps", type=float, default=0.02)
+    parser.add_argument("--wheel-odom-heading-gain", type=float, default=0.55)
+    parser.add_argument("--wheel-odom-heading-limit-deg", type=float, default=3.0)
+    parser.add_argument("--wheel-odom-prediction-process-gain", type=float, default=0.45)
+    parser.add_argument("--wheel-odom-prediction-speed-gain", type=float, default=0.55)
+    parser.add_argument("--wheel-odom-prediction-max-lead-s", type=float, default=0.36)
+    parser.add_argument("--wheel-odom-prediction-offset-gain", type=float, default=0.012)
+    parser.add_argument("--wheel-odom-prediction-offset-limit-norm", type=float, default=0.026)
+    parser.add_argument("--wheel-odom-prediction-heading-gain", type=float, default=0.90)
+    parser.add_argument("--wheel-odom-prediction-heading-limit-deg", type=float, default=2.8)
+    parser.add_argument("--wheel-odom-turn-guard-age-start-s", type=float, default=0.12)
+    parser.add_argument("--wheel-odom-turn-guard-age-full-s", type=float, default=0.30)
+    parser.add_argument("--wheel-odom-turn-guard-wz-dps", type=float, default=0.25)
+    parser.add_argument("--wheel-odom-turn-guard-offset-norm", type=float, default=0.028)
+    parser.add_argument("--wheel-odom-turn-guard-predict-ratio", type=float, default=0.58)
+    parser.add_argument("--wheel-odom-turn-guard-min-scale", type=float, default=0.18)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -916,6 +954,7 @@ class PlantRowGUI:
         args.cruise_vx = self.current_cruise_vx()
         args.target_center_offset_px = self.current_target_center_offset_px()
         args.vehicle_direction_angle_deg = self.current_vehicle_direction_angle_deg()
+        runner.apply_low_latency_control_defaults(args)
         return args
 
     def build_runner_command(self, args: argparse.Namespace) -> list[str]:
@@ -1009,6 +1048,14 @@ class PlantRowGUI:
             str(args.centerline_stabilize_alpha),
             "--centerline-max-jump-norm",
             str(args.centerline_max_jump_norm),
+            "--latency-speed-guard-start-s",
+            str(args.latency_speed_guard_start_s),
+            "--latency-speed-guard-full-s",
+            str(args.latency_speed_guard_full_s),
+            "--latency-speed-guard-min-scale",
+            str(args.latency_speed_guard_min_scale),
+            "--latency-stop-age-s",
+            str(args.latency_stop_age_s),
             "--forward-large-offset-norm",
             str(args.forward_large_offset_norm),
             "--forward-small-offset-norm",
@@ -1021,6 +1068,18 @@ class PlantRowGUI:
             str(args.forward_precenter_norm),
             "--forward-precenter-damping",
             str(args.forward_precenter_damping),
+            "--forward-speed-lookahead-start-vx",
+            str(args.forward_speed_lookahead_start_vx),
+            "--forward-speed-lookahead-full-vx",
+            str(args.forward_speed_lookahead_full_vx),
+            "--forward-speed-lookahead-y-ratio",
+            str(args.forward_speed_lookahead_y_ratio),
+            "--forward-offset-turn-gain-start-norm",
+            str(args.forward_offset_turn_gain_start_norm),
+            "--forward-offset-turn-gain-full-norm",
+            str(args.forward_offset_turn_gain_full_norm),
+            "--forward-offset-turn-gain-max",
+            str(args.forward_offset_turn_gain_max),
             "--forward-speed-turn-reference-vx",
             str(args.forward_speed_turn_reference_vx),
             "--forward-speed-turn-exponent",
@@ -1039,6 +1098,16 @@ class PlantRowGUI:
             str(args.forward_error_slow_heading_start_deg),
             "--forward-error-slow-heading-full-deg",
             str(args.forward_error_slow_heading_full_deg),
+            "--forward-speed-recover-hold-s",
+            str(args.forward_speed_recover_hold_s),
+            "--forward-speed-recover-scale",
+            str(args.forward_speed_recover_scale),
+            "--forward-speed-recover-wz-dps",
+            str(args.forward_speed_recover_wz_dps),
+            "--forward-speed-recover-heading-deg",
+            str(args.forward_speed_recover_heading_deg),
+            "--forward-speed-recover-offset-norm",
+            str(args.forward_speed_recover_offset_norm),
             "--forward-align-heading-start-deg",
             str(args.forward_align_heading_start_deg),
             "--forward-align-heading-full-deg",
@@ -1059,6 +1128,46 @@ class PlantRowGUI:
             str(args.forward_prediction_offset_limit_norm),
             "--forward-prediction-heading-limit-deg",
             str(args.forward_prediction_heading_limit_deg),
+            "--wheel-odom-process-gain",
+            str(args.wheel_odom_process_gain),
+            "--wheel-odom-max-lead-s",
+            str(args.wheel_odom_max_lead_s),
+            "--wheel-odom-forward-px-per-m",
+            str(args.wheel_odom_forward_px_per_m),
+            "--wheel-odom-forward-max-px",
+            str(args.wheel_odom_forward_max_px),
+            "--wheel-odom-min-speed-mps",
+            str(args.wheel_odom_min_speed_mps),
+            "--wheel-odom-heading-gain",
+            str(args.wheel_odom_heading_gain),
+            "--wheel-odom-heading-limit-deg",
+            str(args.wheel_odom_heading_limit_deg),
+            "--wheel-odom-prediction-process-gain",
+            str(args.wheel_odom_prediction_process_gain),
+            "--wheel-odom-prediction-speed-gain",
+            str(args.wheel_odom_prediction_speed_gain),
+            "--wheel-odom-prediction-max-lead-s",
+            str(args.wheel_odom_prediction_max_lead_s),
+            "--wheel-odom-prediction-offset-gain",
+            str(args.wheel_odom_prediction_offset_gain),
+            "--wheel-odom-prediction-offset-limit-norm",
+            str(args.wheel_odom_prediction_offset_limit_norm),
+            "--wheel-odom-prediction-heading-gain",
+            str(args.wheel_odom_prediction_heading_gain),
+            "--wheel-odom-prediction-heading-limit-deg",
+            str(args.wheel_odom_prediction_heading_limit_deg),
+            "--wheel-odom-turn-guard-age-start-s",
+            str(args.wheel_odom_turn_guard_age_start_s),
+            "--wheel-odom-turn-guard-age-full-s",
+            str(args.wheel_odom_turn_guard_age_full_s),
+            "--wheel-odom-turn-guard-wz-dps",
+            str(args.wheel_odom_turn_guard_wz_dps),
+            "--wheel-odom-turn-guard-offset-norm",
+            str(args.wheel_odom_turn_guard_offset_norm),
+            "--wheel-odom-turn-guard-predict-ratio",
+            str(args.wheel_odom_turn_guard_predict_ratio),
+            "--wheel-odom-turn-guard-min-scale",
+            str(args.wheel_odom_turn_guard_min_scale),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -1122,8 +1231,12 @@ class PlantRowGUI:
             command.append("--low-beam")
         if args.no_control:
             command.append("--no-control")
+        if args.no_wheel_odom:
+            command.append("--no-wheel-odom")
         if args.no_latest_frame_reader:
             command.append("--no-latest-frame-reader")
+        if args.low_latency_control:
+            command.append("--low-latency-control")
         if args.debug:
             command.append("--debug")
         return command
@@ -1359,6 +1472,8 @@ class PlantRowGUI:
             lost_frames = 0
             previous_offset_norm = 0.0
             previous_control_ts = 0.0
+            latest_feedback: dict[str, Any] = {}
+            forward_speed_recover_hold_until = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
             last_timing_log_ts = 0.0
@@ -1426,10 +1541,28 @@ class PlantRowGUI:
                 if self.direction_mode == "reverse":
                     target_vx = -target_vx
                 control_args = runner.control_args_for_direction(args, self.direction_mode == "reverse")
+                feedback_for_motion = latest_feedback
 
                 control_point = runner.centerline_control_point(centerline, control_args, image_height=mask.shape[0])
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
+                    control_point = runner.adjust_control_point_for_forward_speed(
+                        centerline,
+                        control_point,
+                        mask.shape[0],
+                        target_vx,
+                        self.direction_mode == "reverse",
+                        control_args,
+                    )
+                    control_point, wheel_odom_lead_s, wheel_odom_motion = runner.compensate_control_point_with_motion(
+                        centerline,
+                        control_point,
+                        mask.shape[0],
+                        feedback_for_motion,
+                        frame_age_s,
+                        process_s,
+                        control_args,
+                    )
                     target_offset_px = self.current_target_center_offset_px()
                     target_x = runner.target_center_x(
                         width,
@@ -1438,6 +1571,12 @@ class PlantRowGUI:
                     offset_px = float(control_point[0] - target_x)
                     offset_norm = offset_px / max(1.0, width * 0.5)
                     heading_deg = runner.compute_heading_deg(centerline)
+                    heading_deg, wheel_odom_motion = runner.apply_wheel_odometry_heading_compensation(
+                        heading_deg,
+                        feedback_for_motion,
+                        wheel_odom_lead_s,
+                        control_args,
+                    )
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
                     crossing_reset = (
@@ -1467,6 +1606,15 @@ class PlantRowGUI:
                         process_s,
                         control_args,
                     )
+                    control_offset_norm, control_heading_deg, wheel_odom_motion = runner.apply_wheel_odometry_track_prediction(
+                        control_offset_norm,
+                        control_heading_deg,
+                        feedback_for_motion,
+                        frame_age_s,
+                        process_s,
+                        target_vx,
+                        control_args,
+                    )
                     body_cmd, smoothed_wz = runner.compute_track_command(
                         offset_norm=control_offset_norm,
                         heading_deg=control_heading_deg,
@@ -1474,6 +1622,26 @@ class PlantRowGUI:
                         smoothed_wz=smoothed_wz,
                         args=control_args,
                     )
+                    if target_vx >= 0.0:
+                        body_cmd, smoothed_wz = runner.apply_wheel_odometry_turn_guard(
+                            body_cmd,
+                            smoothed_wz,
+                            filtered_offset_norm,
+                            control_offset_norm,
+                            feedback_for_motion,
+                            frame_age_s,
+                            process_s,
+                            control_args,
+                        )
+                        body_cmd, forward_speed_recover_hold_until = runner.apply_forward_speed_recovery_hold(
+                            body_cmd,
+                            control_offset_norm,
+                            control_heading_deg,
+                            target_vx,
+                            process_done,
+                            forward_speed_recover_hold_until,
+                            control_args,
+                        )
                     if target_vx < 0.0:
                         body_cmd = runner.apply_reverse_near_correction(
                             body_cmd,
@@ -1505,11 +1673,13 @@ class PlantRowGUI:
                             body_cmd.wz *= float(args.reverse_wz_sign)
                             body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
 
+                body_cmd = runner.apply_latency_speed_guard(body_cmd, frame_age_s, process_s, args)
                 if sender is not None:
                     sender.update(body_cmd, steering_cmd, io_cmd)
                     feedback = sender.feedback_snapshot()
                 else:
                     feedback = {}
+                latest_feedback = feedback
 
                 frame_b64 = None
                 now_preview = time.perf_counter()

@@ -551,12 +551,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heading-filter-alpha", type=float, default=0.24, help="朝向偏差滤波，越小越稳")
     parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32, help="梯形中线跨帧滤波，越小越稳")
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055, help="中线单帧最大跳变比例，超过则保持上一帧")
+    parser.add_argument("--low-latency-control", action="store_true", help="减少控制滤波滞后，并在旧帧时自动降速")
+    parser.add_argument("--latency-speed-guard-start-s", type=float, default=0.16, help="Frame age where latency speed guard begins")
+    parser.add_argument("--latency-speed-guard-full-s", type=float, default=0.34, help="Frame age where latency speed guard is fully applied")
+    parser.add_argument("--latency-speed-guard-min-scale", type=float, default=0.35, help="Minimum speed scale under latency guard")
+    parser.add_argument("--latency-stop-age-s", type=float, default=0.0, help="Stop when frame age exceeds this value; 0 disables")
     parser.add_argument("--forward-large-offset-norm", type=float, default=0.10, help="Forward mode offset threshold for stronger recovery")
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045, help="Forward mode offset threshold for gentle steering")
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35, help="Forward mode extra turn limit for large offsets")
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35, help="Forward mode yaw scale near center")
     parser.add_argument("--forward-precenter-norm", type=float, default=0.12, help="Forward mode begins straightening before crossing center")
     parser.add_argument("--forward-precenter-damping", type=float, default=0.92, help="Forward mode yaw damping while approaching center")
+    parser.add_argument("--forward-speed-lookahead-start-vx", type=float, default=0.10, help="Forward speed where control point begins moving farther ahead")
+    parser.add_argument("--forward-speed-lookahead-full-vx", type=float, default=0.16, help="Forward speed where farther control point is fully applied")
+    parser.add_argument("--forward-speed-lookahead-y-ratio", type=float, default=0.56, help="High-speed fixed control point y ratio, 0=top and 1=bottom")
+    parser.add_argument("--forward-offset-turn-gain-start-norm", type=float, default=0.035, help="Offset where extra turn gain begins")
+    parser.add_argument("--forward-offset-turn-gain-full-norm", type=float, default=0.12, help="Offset where extra turn gain is fully applied")
+    parser.add_argument("--forward-offset-turn-gain-max", type=float, default=1.20, help="Maximum offset-based turn gain multiplier")
     parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08, help="Forward mode speed used as neutral turn scale")
     parser.add_argument("--forward-speed-turn-exponent", type=float, default=0.65, help="Forward mode continuous speed-to-turn exponent")
     parser.add_argument("--forward-speed-turn-min-scale", type=float, default=0.65, help="Forward mode minimum turn scale at higher speed")
@@ -566,6 +577,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-error-slow-offset-full-norm", type=float, default=0.12, help="Forward mode offset where slow speed is fully applied")
     parser.add_argument("--forward-error-slow-heading-start-deg", type=float, default=3.0, help="Forward mode heading where speed begins slowing")
     parser.add_argument("--forward-error-slow-heading-full-deg", type=float, default=9.0, help="Forward mode heading where slow speed is fully applied")
+    parser.add_argument("--forward-speed-recover-hold-s", type=float, default=0.55, help="Keep slow speed briefly after a turn before returning to cruise")
+    parser.add_argument("--forward-speed-recover-scale", type=float, default=0.45, help="Speed scale while waiting for the body to straighten after turning")
+    parser.add_argument("--forward-speed-recover-wz-dps", type=float, default=0.38, help="Yaw threshold that starts the slow recovery hold")
+    parser.add_argument("--forward-speed-recover-heading-deg", type=float, default=3.2, help="Heading threshold that starts the slow recovery hold")
+    parser.add_argument("--forward-speed-recover-offset-norm", type=float, default=0.055, help="Offset threshold that starts the slow recovery hold")
     parser.add_argument("--forward-align-heading-start-deg", type=float, default=5.0, help="Forward mode begins heading-first alignment at this angle")
     parser.add_argument("--forward-align-heading-full-deg", type=float, default=10.0, help="Forward mode full heading-first alignment at this angle")
     parser.add_argument("--forward-align-max-wz", type=float, default=0.85, help="Forward mode max yaw while heading-first alignment is active")
@@ -577,6 +593,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-gain", type=float, default=0.16, help="Forward mode prediction gain for heading trend")
     parser.add_argument("--forward-prediction-offset-limit-norm", type=float, default=0.008, help="Forward mode maximum added predicted lateral error")
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8, help="Forward mode maximum added predicted heading error")
+    parser.add_argument("--no-wheel-odom", action="store_true", help="Disable wheel odometry compensation from chassis feedback")
+    parser.add_argument("--wheel-odom-process-gain", type=float, default=0.20, help="Extra wheel odom lead from current processing time")
+    parser.add_argument("--wheel-odom-max-lead-s", type=float, default=0.25, help="Maximum wheel odom compensation lead time in seconds")
+    parser.add_argument("--wheel-odom-forward-px-per-m", type=float, default=420.0, help="Image y advance per traveled meter for wheel odom compensation")
+    parser.add_argument("--wheel-odom-forward-max-px", type=float, default=36.0, help="Maximum image y advance in pixels from wheel odom compensation")
+    parser.add_argument("--wheel-odom-min-speed-mps", type=float, default=0.02, help="Minimum feedback speed to enable wheel odom compensation")
+    parser.add_argument("--wheel-odom-heading-gain", type=float, default=0.55, help="Heading compensation gain from chassis yaw feedback")
+    parser.add_argument("--wheel-odom-heading-limit-deg", type=float, default=3.0, help="Maximum heading compensation from wheel odom feedback")
+    parser.add_argument("--wheel-odom-prediction-process-gain", type=float, default=0.45, help="Wheel odom prediction lead from processing time")
+    parser.add_argument("--wheel-odom-prediction-speed-gain", type=float, default=0.55, help="Extra wheel odom prediction lead from forward speed")
+    parser.add_argument("--wheel-odom-prediction-max-lead-s", type=float, default=0.36, help="Maximum wheel odom prediction lead")
+    parser.add_argument("--wheel-odom-prediction-offset-gain", type=float, default=0.012, help="Offset prediction gain from chassis yaw feedback")
+    parser.add_argument("--wheel-odom-prediction-offset-limit-norm", type=float, default=0.026, help="Maximum wheel odom predicted offset correction")
+    parser.add_argument("--wheel-odom-prediction-heading-gain", type=float, default=0.90, help="Heading prediction gain from chassis yaw feedback")
+    parser.add_argument("--wheel-odom-prediction-heading-limit-deg", type=float, default=2.8, help="Maximum wheel odom predicted heading correction")
+    parser.add_argument("--wheel-odom-turn-guard-age-start-s", type=float, default=0.12, help="Frame age where wheel odom turn guard begins")
+    parser.add_argument("--wheel-odom-turn-guard-age-full-s", type=float, default=0.30, help="Frame age where wheel odom turn guard is fully applied")
+    parser.add_argument("--wheel-odom-turn-guard-wz-dps", type=float, default=0.25, help="Chassis yaw threshold for turn overshoot guard")
+    parser.add_argument("--wheel-odom-turn-guard-offset-norm", type=float, default=0.028, help="Minimum measured offset for turn overshoot guard")
+    parser.add_argument("--wheel-odom-turn-guard-predict-ratio", type=float, default=0.58, help="Guard activates when predicted offset is this fraction of measured offset")
+    parser.add_argument("--wheel-odom-turn-guard-min-scale", type=float, default=0.18, help="Minimum yaw scale while wheel odom turn guard is active")
     parser.add_argument("--lost-stop-frames", type=int, default=12, help="连续多少帧丢线后停车")
     parser.add_argument("--command-timeout-s", type=float, default=0.0, help="超过该时间没有新视觉命令则停车；0 表示不按时间硬停车")
     parser.add_argument("--max-process-s", type=float, default=0.0, help="单帧视觉处理超过该时间则本帧停车；0 表示不按推理耗时硬停车")
@@ -769,6 +806,81 @@ def centerline_point_at_ratio(centerline: CenterlineResult, ratio: float) -> tup
     return x, y
 
 
+def adjust_control_point_for_forward_speed(
+    centerline: CenterlineResult,
+    control_point: tuple[float, float] | None,
+    image_height: int,
+    cruise_vx: float,
+    reverse: bool,
+    args: argparse.Namespace,
+) -> tuple[float, float] | None:
+    if reverse or control_point is None or not centerline.found or image_height <= 1:
+        return control_point
+    speed_abs = abs(float(cruise_vx))
+    amount = linear_ramp(
+        speed_abs,
+        float(getattr(args, "forward_speed_lookahead_start_vx", 0.10)),
+        float(getattr(args, "forward_speed_lookahead_full_vx", 0.16)),
+    )
+    if amount <= 0.0:
+        return control_point
+    current_ratio = float(control_point[1]) / max(1.0, float(image_height - 1))
+    fast_ratio = float(np.clip(getattr(args, "forward_speed_lookahead_y_ratio", 0.58), 0.0, 1.0))
+    y_ratio = (1.0 - amount) * current_ratio + amount * fast_ratio
+    return centerline_point_at_y(centerline, float(image_height - 1) * y_ratio)
+
+
+def wheel_odometry_enabled(args: argparse.Namespace) -> bool:
+    return not bool(getattr(args, "no_wheel_odom", False))
+
+
+def feedback_motion_estimate(feedback: dict[str, Any]) -> dict[str, Any]:
+    ctrl_fb = feedback.get("ctrl_fb", {}) if isinstance(feedback, dict) else {}
+    steering_fb = feedback.get("steering_ctrl_fb", {}) if isinstance(feedback, dict) else {}
+    wheel_speeds: list[float] = []
+    for key in ("lf_wheel_fb", "lr_wheel_fb", "rr_wheel_fb", "rf_wheel_fb"):
+        wheel_fb = feedback.get(key, {}) if isinstance(feedback, dict) else {}
+        try:
+            wheel_speeds.append(float(wheel_fb.get("speed_mps", 0.0)))
+        except Exception:
+            continue
+
+    vx_mps = 0.0
+    vx_source = "none"
+    if wheel_speeds:
+        vx_mps = float(sum(wheel_speeds) / len(wheel_speeds))
+        vx_source = "wheel_fb"
+    else:
+        try:
+            wheel_speed = float(steering_fb.get("wheel_speed_mps", 0.0))
+        except Exception:
+            wheel_speed = 0.0
+        if abs(wheel_speed) > 1e-6:
+            vx_mps = wheel_speed
+            vx_source = "steering_ctrl_fb"
+        else:
+            try:
+                vx_mps = float(ctrl_fb.get("vx_mps", 0.0))
+                vx_source = "ctrl_fb"
+            except Exception:
+                vx_mps = 0.0
+
+    try:
+        wz_dps = float(ctrl_fb.get("wz_dps", 0.0))
+        wz_source = "ctrl_fb"
+    except Exception:
+        wz_dps = 0.0
+        wz_source = "none"
+
+    return {
+        "vx_mps": vx_mps,
+        "wz_dps": wz_dps,
+        "vx_source": vx_source,
+        "wz_source": wz_source,
+        "wheel_count": len(wheel_speeds),
+    }
+
+
 def control_args_for_direction(args: argparse.Namespace, reverse: bool) -> argparse.Namespace:
     if not reverse:
         return args
@@ -928,6 +1040,26 @@ def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def apply_low_latency_control_defaults(args: argparse.Namespace) -> None:
+    if not bool(getattr(args, "low_latency_control", False)):
+        return
+    args.low_pass = max(float(getattr(args, "low_pass", 0.35)), 0.62)
+    args.offset_filter_alpha = max(float(getattr(args, "offset_filter_alpha", 0.30)), 0.58)
+    args.heading_filter_alpha = max(float(getattr(args, "heading_filter_alpha", 0.24)), 0.50)
+    args.centerline_stabilize_alpha = max(float(getattr(args, "centerline_stabilize_alpha", 0.32)), 0.68)
+    args.centerline_max_jump_norm = max(float(getattr(args, "centerline_max_jump_norm", 0.055)), 0.090)
+    args.forward_precenter_norm = max(float(getattr(args, "forward_precenter_norm", 0.12)), 0.15)
+    args.forward_precenter_damping = min(float(getattr(args, "forward_precenter_damping", 0.92)), 0.65)
+    args.forward_prediction_process_gain = max(float(getattr(args, "forward_prediction_process_gain", 0.10)), 0.22)
+    args.forward_prediction_max_lead_s = max(float(getattr(args, "forward_prediction_max_lead_s", 0.08)), 0.16)
+    args.forward_prediction_offset_gain = max(float(getattr(args, "forward_prediction_offset_gain", 0.18)), 0.26)
+    args.forward_prediction_heading_gain = max(float(getattr(args, "forward_prediction_heading_gain", 0.16)), 0.24)
+    args.wheel_odom_turn_guard_age_start_s = min(float(getattr(args, "wheel_odom_turn_guard_age_start_s", 0.12)), 0.07)
+    args.wheel_odom_turn_guard_age_full_s = min(float(getattr(args, "wheel_odom_turn_guard_age_full_s", 0.30)), 0.18)
+    args.forward_speed_recover_hold_s = max(float(getattr(args, "forward_speed_recover_hold_s", 0.55)), 0.70)
+    args.forward_speed_recover_scale = min(float(getattr(args, "forward_speed_recover_scale", 0.45)), 0.36)
+
+
 def smooth_value(previous: float, current: float, alpha: float) -> float:
     alpha = float(np.clip(alpha, 0.0, 1.0))
     return (1.0 - alpha) * previous + alpha * current
@@ -991,6 +1123,233 @@ def predict_track_state(
     return float(offset_norm + offset_add), float(heading_deg + heading_add)
 
 
+def compensate_control_point_with_motion(
+    centerline: CenterlineResult,
+    control_point: tuple[float, float] | None,
+    image_height: int,
+    feedback: dict[str, Any],
+    frame_age_s: float,
+    process_s: float,
+    args: argparse.Namespace,
+) -> tuple[tuple[float, float] | None, float, dict[str, Any]]:
+    motion = feedback_motion_estimate(feedback)
+    if not wheel_odometry_enabled(args) or control_point is None or not centerline.found:
+        return control_point, 0.0, motion
+
+    lead_s = float(
+        np.clip(
+            float(frame_age_s) + float(process_s) * float(getattr(args, "wheel_odom_process_gain", 0.20)),
+            0.0,
+            float(getattr(args, "wheel_odom_max_lead_s", 0.25)),
+        )
+    )
+    vx_mps = float(motion.get("vx_mps", 0.0))
+    if lead_s <= 1e-4 or abs(vx_mps) < float(getattr(args, "wheel_odom_min_speed_mps", 0.02)):
+        return control_point, lead_s, motion
+
+    forward_px = clamp(
+        abs(vx_mps) * lead_s * float(getattr(args, "wheel_odom_forward_px_per_m", 420.0)),
+        0.0,
+        float(getattr(args, "wheel_odom_forward_max_px", 36.0)),
+    )
+    target_y = float(control_point[1]) + (-forward_px if vx_mps >= 0.0 else forward_px)
+    target_y = float(np.clip(target_y, 0.0, max(0, image_height - 1)))
+    compensated_point = centerline_point_at_y(centerline, target_y)
+    if compensated_point is None:
+        return control_point, lead_s, motion
+    return compensated_point, lead_s, motion
+
+
+def apply_wheel_odometry_heading_compensation(
+    heading_deg: float,
+    feedback: dict[str, Any],
+    lead_s: float,
+    args: argparse.Namespace,
+) -> tuple[float, dict[str, Any]]:
+    motion = feedback_motion_estimate(feedback)
+    if not wheel_odometry_enabled(args):
+        return heading_deg, motion
+    heading_add = float(motion.get("wz_dps", 0.0)) * float(lead_s) * float(
+        getattr(args, "wheel_odom_heading_gain", 0.55)
+    )
+    heading_add = float(
+        np.clip(
+            heading_add,
+            -float(getattr(args, "wheel_odom_heading_limit_deg", 3.0)),
+            float(getattr(args, "wheel_odom_heading_limit_deg", 3.0)),
+        )
+    )
+    return float(heading_deg + heading_add), motion
+
+
+def apply_wheel_odometry_track_prediction(
+    offset_norm: float,
+    heading_deg: float,
+    feedback: dict[str, Any],
+    frame_age_s: float,
+    process_s: float,
+    cruise_vx: float,
+    args: argparse.Namespace,
+) -> tuple[float, float, dict[str, Any]]:
+    motion = feedback_motion_estimate(feedback)
+    if not wheel_odometry_enabled(args) or bool(getattr(args, "disable_offset_heading_protection", False)):
+        return offset_norm, heading_deg, motion
+
+    vx_mps = float(motion.get("vx_mps", 0.0))
+    wz_dps = float(motion.get("wz_dps", 0.0))
+    if abs(vx_mps) < float(getattr(args, "wheel_odom_min_speed_mps", 0.02)) and abs(wz_dps) < 0.05:
+        return offset_norm, heading_deg, motion
+
+    lead_s = float(
+        np.clip(
+            float(frame_age_s)
+            + float(process_s) * float(getattr(args, "wheel_odom_prediction_process_gain", 0.45))
+            + abs(float(cruise_vx)) * float(getattr(args, "wheel_odom_prediction_speed_gain", 0.55)),
+            0.0,
+            float(getattr(args, "wheel_odom_prediction_max_lead_s", 0.36)),
+        )
+    )
+    if lead_s <= 1e-4:
+        return offset_norm, heading_deg, motion
+
+    offset_add = wz_dps * lead_s * float(getattr(args, "wheel_odom_prediction_offset_gain", 0.012))
+    heading_add = wz_dps * lead_s * float(getattr(args, "wheel_odom_prediction_heading_gain", 0.90))
+    offset_add = float(
+        np.clip(
+            offset_add,
+            -float(getattr(args, "wheel_odom_prediction_offset_limit_norm", 0.026)),
+            float(getattr(args, "wheel_odom_prediction_offset_limit_norm", 0.026)),
+        )
+    )
+    heading_add = float(
+        np.clip(
+            heading_add,
+            -float(getattr(args, "wheel_odom_prediction_heading_limit_deg", 2.8)),
+            float(getattr(args, "wheel_odom_prediction_heading_limit_deg", 2.8)),
+        )
+    )
+    return float(offset_norm + offset_add), float(heading_deg + heading_add), motion
+
+
+def apply_wheel_odometry_turn_guard(
+    body_cmd: BodyCommand,
+    smoothed_wz: float,
+    measured_offset_norm: float,
+    predicted_offset_norm: float,
+    feedback: dict[str, Any],
+    frame_age_s: float,
+    process_s: float,
+    args: argparse.Namespace,
+) -> tuple[BodyCommand, float]:
+    if not wheel_odometry_enabled(args) or bool(getattr(args, "disable_offset_heading_protection", False)):
+        return body_cmd, smoothed_wz
+    if body_cmd.vx <= 0.0:
+        return body_cmd, smoothed_wz
+
+    measured_abs = abs(float(measured_offset_norm))
+    if measured_abs < float(getattr(args, "wheel_odom_turn_guard_offset_norm", 0.028)):
+        return body_cmd, smoothed_wz
+
+    motion = feedback_motion_estimate(feedback)
+    wz_dps = float(motion.get("wz_dps", 0.0))
+    if abs(wz_dps) < float(getattr(args, "wheel_odom_turn_guard_wz_dps", 0.25)):
+        return body_cmd, smoothed_wz
+
+    desired_wz_sign = math.copysign(1.0, float(args.steer_sign) * float(measured_offset_norm))
+    chassis_correcting = math.copysign(1.0, wz_dps) == desired_wz_sign
+    if not chassis_correcting:
+        return body_cmd, smoothed_wz
+
+    predicted_abs = abs(float(predicted_offset_norm))
+    ratio = predicted_abs / max(1e-6, measured_abs)
+    crossed_center = float(measured_offset_norm) * float(predicted_offset_norm) <= 0.0
+    ratio_trigger = ratio < float(getattr(args, "wheel_odom_turn_guard_predict_ratio", 0.58))
+    if not crossed_center and not ratio_trigger:
+        return body_cmd, smoothed_wz
+
+    age_s = max(0.0, float(frame_age_s) + float(process_s))
+    age_amount = linear_ramp(
+        age_s,
+        float(getattr(args, "wheel_odom_turn_guard_age_start_s", 0.12)),
+        float(getattr(args, "wheel_odom_turn_guard_age_full_s", 0.30)),
+    )
+    if crossed_center:
+        scale = 0.0
+    else:
+        min_scale = float(np.clip(getattr(args, "wheel_odom_turn_guard_min_scale", 0.18), 0.0, 1.0))
+        scale = max(min_scale, min(1.0, ratio / max(1e-6, float(getattr(args, "wheel_odom_turn_guard_predict_ratio", 0.58)))))
+        scale *= 1.0 - 0.55 * age_amount
+
+    body_cmd.wz *= scale
+    smoothed_wz *= scale
+    if abs(body_cmd.wz) < 0.16:
+        body_cmd.wz = 0.0
+        smoothed_wz = 0.0
+    return body_cmd, smoothed_wz
+
+
+def apply_forward_speed_recovery_hold(
+    body_cmd: BodyCommand,
+    offset_norm: float,
+    heading_deg: float,
+    cruise_vx: float,
+    now_s: float,
+    hold_until_s: float,
+    args: argparse.Namespace,
+) -> tuple[BodyCommand, float]:
+    if bool(getattr(args, "disable_offset_heading_protection", False)) or body_cmd.vx <= 0.0:
+        return body_cmd, hold_until_s
+
+    turn_active = (
+        abs(float(body_cmd.wz)) > float(getattr(args, "forward_speed_recover_wz_dps", 0.38))
+        or abs(float(offset_norm)) > float(getattr(args, "forward_speed_recover_offset_norm", 0.055))
+        or abs(float(heading_deg)) > float(getattr(args, "forward_speed_recover_heading_deg", 3.2))
+    )
+    if turn_active:
+        hold_until_s = max(
+            float(hold_until_s),
+            float(now_s) + max(0.0, float(getattr(args, "forward_speed_recover_hold_s", 0.55))),
+        )
+
+    if float(now_s) < float(hold_until_s):
+        recover_scale = float(np.clip(getattr(args, "forward_speed_recover_scale", 0.45), 0.10, 1.0))
+        slow_vx = min(
+            abs(float(cruise_vx)) * recover_scale,
+            float(getattr(args, "forward_error_slow_vx", 0.05)),
+        )
+        min_vx = min(abs(float(cruise_vx)), max(0.03, slow_vx))
+        body_cmd.vx = math.copysign(min(abs(float(body_cmd.vx)), min_vx), body_cmd.vx)
+    return body_cmd, hold_until_s
+
+
+def apply_latency_speed_guard(
+    body_cmd: BodyCommand,
+    frame_age_s: float,
+    process_s: float,
+    args: argparse.Namespace,
+) -> BodyCommand:
+    if not bool(getattr(args, "low_latency_control", False)):
+        return body_cmd
+    age_s = max(0.0, float(frame_age_s) + float(process_s))
+    stop_age_s = float(getattr(args, "latency_stop_age_s", 0.0))
+    if stop_age_s > 0.0 and age_s >= stop_age_s:
+        body_cmd.vx = 0.0
+        body_cmd.wz = 0.0
+        return body_cmd
+
+    amount = linear_ramp(
+        age_s,
+        float(getattr(args, "latency_speed_guard_start_s", 0.16)),
+        float(getattr(args, "latency_speed_guard_full_s", 0.34)),
+    )
+    if amount <= 0.0:
+        return body_cmd
+    min_scale = float(np.clip(getattr(args, "latency_speed_guard_min_scale", 0.35), 0.10, 1.0))
+    scale = (1.0 - amount) + amount * min_scale
+    body_cmd.vx *= scale
+    return body_cmd
+
+
 def compute_track_command(
     offset_norm: float,
     heading_deg: float,
@@ -1020,21 +1379,31 @@ def compute_track_command(
 
     # With slow inference, corrections must be short. Once the line is close to
     # center, decay yaw quickly so the chassis straightens before the next frame.
+    offset_turn_gain = 1.0
+    if not disable_offset_heading_protection:
+        offset_turn_gain = 1.0 + (
+            float(getattr(args, "forward_offset_turn_gain_max", 1.35)) - 1.0
+        ) * linear_ramp(
+            offset_abs,
+            float(getattr(args, "forward_offset_turn_gain_start_norm", 0.035)),
+            float(getattr(args, "forward_offset_turn_gain_full_norm", 0.12)),
+        )
+    kp_offset_effective = float(args.kp_offset) * offset_turn_gain
     if offset_abs < 0.035 and heading_abs < 2.2:
         raw_wz = 0.0
     elif heading_align_amount > 0.0:
         offset_weight = 1.0 - 0.75 * heading_align_amount
         heading_weight = 1.0 + 0.65 * heading_align_amount
         raw_wz = args.steer_sign * (
-            args.kp_offset * offset_weight * offset_norm + args.kp_heading * heading_weight * heading_for_control
+            kp_offset_effective * offset_weight * offset_norm + args.kp_heading * heading_weight * heading_for_control
         )
     elif recenter_mode:
         raw_wz = args.steer_sign * (
-            (args.kp_offset * 0.9) * offset_norm + (args.kp_heading * 0.35) * heading_for_control
+            (kp_offset_effective * 0.9) * offset_norm + (args.kp_heading * 0.35) * heading_for_control
         )
     else:
         raw_wz = args.steer_sign * (
-            args.kp_offset * offset_norm + args.kp_heading * heading_for_control
+            kp_offset_effective * offset_norm + args.kp_heading * heading_for_control
         )
     if not disable_offset_heading_protection:
         reference_vx = max(0.03, float(getattr(args, "forward_speed_turn_reference_vx", 0.08)))
@@ -1063,6 +1432,8 @@ def compute_track_command(
     # then return toward zero quickly.
     turn_limit = min(float(args.max_wz), 0.55 + 2.2 * min(offset_abs, 0.22))
     if not disable_offset_heading_protection:
+        turn_limit *= min(offset_turn_gain, float(getattr(args, "forward_offset_turn_gain_max", 1.35)))
+    if not disable_offset_heading_protection:
         turn_limit *= speed_turn_scale
     if not disable_offset_heading_protection:
         large_offset_norm = float(getattr(args, "forward_large_offset_norm", 0.10))
@@ -1089,18 +1460,24 @@ def compute_track_command(
     if not disable_offset_heading_protection and offset_abs < 0.10 and heading_abs < 7.0:
         target_wz *= 0.45
     max_step = 0.45
-    alpha = min(float(args.low_pass), 0.35)
+    alpha_cap = 0.64 if bool(getattr(args, "low_latency_control", False)) else 0.35
+    alpha = min(float(args.low_pass), alpha_cap)
     if not disable_offset_heading_protection:
         if offset_abs > float(getattr(args, "forward_large_offset_norm", 0.10)) or heading_abs > 8.0:
-            max_step = 0.55
-            alpha = max(alpha, 0.36)
+            max_step = 0.78 if bool(getattr(args, "low_latency_control", False)) else 0.55
+            alpha = max(alpha, 0.54 if bool(getattr(args, "low_latency_control", False)) else 0.36)
         elif offset_abs < float(getattr(args, "forward_small_offset_norm", 0.045)) and heading_abs < 4.0:
-            max_step = 0.28
-            alpha = min(alpha, 0.26)
+            max_step = 0.36 if bool(getattr(args, "low_latency_control", False)) else 0.28
+            alpha = min(alpha, 0.40 if bool(getattr(args, "low_latency_control", False)) else 0.26)
     limited_wz = slew_limit(target_wz, smoothed_wz, max_step=max_step)
     if target_wz == 0.0:
         alpha = max(alpha, 0.72)
-    elif not disable_offset_heading_protection and offset_abs < 0.10 and heading_abs < 7.0:
+    elif (
+        not bool(getattr(args, "low_latency_control", False))
+        and not disable_offset_heading_protection
+        and offset_abs < 0.10
+        and heading_abs < 7.0
+    ):
         alpha = min(alpha, 0.16)
     smoothed_wz = smooth_value(smoothed_wz, limited_wz, alpha)
     if (not disable_offset_heading_protection) and offset_abs < 0.025 and heading_abs < 1.8:
@@ -1371,6 +1748,7 @@ def run_with_args(args: argparse.Namespace) -> int:
         raise SystemExit("error: period-ms must stay within 10-50 ms")
     if args.require_npu and Path(args.model).suffix.lower() != ".rknn":
         raise SystemExit("error: --require-npu 已开启，--model 必须是 .rknn 模型，.onnx 会走 CPU")
+    apply_low_latency_control_defaults(args)
     # Make ROS/system packages and py310 RKNN packages visible before importing
     # line_core, otherwise yolo_seg_onnx may cache RKNNLite=None at import time.
     ensure_ros_python_available()
@@ -1433,6 +1811,8 @@ def run_with_args(args: argparse.Namespace) -> int:
     lost_frames = 0
     previous_offset_norm = 0.0
     previous_control_ts = 0.0
+    latest_feedback: dict[str, Any] = {}
+    forward_speed_recover_hold_until = 0.0
 
     try:
         if sender is not None:
@@ -1512,6 +1892,7 @@ def run_with_args(args: argparse.Namespace) -> int:
             io_cmd = IOCommand(light_mode="free" if effective_low_beam else "auto", low_beam=effective_low_beam)
             control_args = control_args_for_direction(args, mode_reverse)
             reference_args = copy.copy(args)
+            feedback_for_motion = latest_feedback
             if mode_vehicle_direction_angle is not None:
                 try:
                     reference_args.vehicle_direction_angle_deg = float(mode_vehicle_direction_angle)
@@ -1521,10 +1902,33 @@ def run_with_args(args: argparse.Namespace) -> int:
             control_point = centerline_control_point(centerline, control_args, image_height=height)
             if mode_enable and (not process_too_slow) and control_point is not None:
                 lost_frames = 0
+                control_point = adjust_control_point_for_forward_speed(
+                    centerline,
+                    control_point,
+                    height,
+                    effective_cruise_vx,
+                    mode_reverse,
+                    control_args,
+                )
+                control_point, wheel_odom_lead_s, wheel_odom_motion = compensate_control_point_with_motion(
+                    centerline,
+                    control_point,
+                    height,
+                    feedback_for_motion,
+                    frame_age_s,
+                    process_s,
+                    control_args,
+                )
                 target_x = target_center_x(width, reference_args)
                 offset_px = float(control_point[0] - target_x)
                 offset_norm = offset_px / max(1.0, width * 0.5)
                 heading_deg = compute_heading_deg(centerline)
+                heading_deg, wheel_odom_motion = apply_wheel_odometry_heading_compensation(
+                    heading_deg,
+                    feedback_for_motion,
+                    wheel_odom_lead_s,
+                    control_args,
+                )
                 filtered_offset_norm = smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                 filtered_heading_deg = smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
                 crossing_reset = (
@@ -1554,6 +1958,15 @@ def run_with_args(args: argparse.Namespace) -> int:
                     process_s,
                     control_args,
                 )
+                control_offset_norm, control_heading_deg, wheel_odom_motion = apply_wheel_odometry_track_prediction(
+                    control_offset_norm,
+                    control_heading_deg,
+                    feedback_for_motion,
+                    frame_age_s,
+                    process_s,
+                    effective_cruise_vx,
+                    control_args,
+                )
                 body_cmd, smoothed_wz = compute_track_command(
                     offset_norm=control_offset_norm,
                     heading_deg=control_heading_deg,
@@ -1561,6 +1974,26 @@ def run_with_args(args: argparse.Namespace) -> int:
                     smoothed_wz=smoothed_wz,
                     args=control_args,
                 )
+                if not mode_reverse:
+                    body_cmd, smoothed_wz = apply_wheel_odometry_turn_guard(
+                        body_cmd,
+                        smoothed_wz,
+                        filtered_offset_norm,
+                        control_offset_norm,
+                        feedback_for_motion,
+                        frame_age_s,
+                        process_s,
+                        control_args,
+                    )
+                    body_cmd, forward_speed_recover_hold_until = apply_forward_speed_recovery_hold(
+                        body_cmd,
+                        control_offset_norm,
+                        control_heading_deg,
+                        effective_cruise_vx,
+                        process_done,
+                        forward_speed_recover_hold_until,
+                        control_args,
+                    )
                 if mode_reverse:
                     body_cmd = apply_reverse_near_correction(
                         body_cmd,
@@ -1593,6 +2026,7 @@ def run_with_args(args: argparse.Namespace) -> int:
             else:
                 body_cmd.wz *= float(args.reverse_wz_sign)
                 body_cmd.wz *= float(np.clip(getattr(args, "reverse_turn_scale", 0.8), 0.05, 1.0))
+            body_cmd = apply_latency_speed_guard(body_cmd, frame_age_s, process_s, args)
 
             if ros_control is not None:
                 ros_control.publish(body_cmd)
@@ -1610,6 +2044,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                 feedback = sender.feedback_snapshot()
             else:
                 feedback = {}
+            latest_feedback = feedback
 
             runtime_fb = feedback.get("_runtime", {})
             command_stale = bool(runtime_fb.get("command_stale", False)) or process_too_slow
