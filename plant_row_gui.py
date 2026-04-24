@@ -215,9 +215,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--control-point-angle-large-deg", type=float, default=12.0)
     parser.add_argument("--crossing-reset-norm", type=float, default=0.16)
     parser.add_argument("--low-pass", type=float, default=0.35)
-    parser.add_argument("--offset-filter-alpha", type=float, default=0.30)
-    parser.add_argument("--heading-filter-alpha", type=float, default=0.24)
-    parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.32)
+    parser.add_argument("--offset-filter-alpha", type=float, default=0.42)
+    parser.add_argument("--heading-filter-alpha", type=float, default=0.36)
+    parser.add_argument("--centerline-stabilize-alpha", type=float, default=0.46)
     parser.add_argument("--centerline-max-jump-norm", type=float, default=0.055)
     parser.add_argument("--forward-large-offset-norm", type=float, default=0.10)
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
@@ -234,6 +234,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-error-slow-offset-full-norm", type=float, default=0.12)
     parser.add_argument("--forward-error-slow-heading-start-deg", type=float, default=3.0)
     parser.add_argument("--forward-error-slow-heading-full-deg", type=float, default=9.0)
+    parser.add_argument("--forward-speed15-start-vx", type=float, default=0.13)
+    parser.add_argument("--forward-speed15-full-vx", type=float, default=0.15)
+    parser.add_argument("--forward-speed15-lookahead-y-ratio", type=float, default=0.54)
+    parser.add_argument("--forward-speed15-near-y-ratio", type=float, default=0.72)
+    parser.add_argument("--forward-speed15-near-heading-start-deg", type=float, default=6.0)
+    parser.add_argument("--forward-speed15-near-heading-full-deg", type=float, default=13.0)
+    parser.add_argument("--forward-speed15-prediction-gain", type=float, default=1.25)
+    parser.add_argument("--forward-speed15-max-wz", type=float, default=0.66)
+    parser.add_argument("--forward-speed15-large-heading-max-wz", type=float, default=1.05)
+    parser.add_argument("--forward-speed15-max-step", type=float, default=0.36)
+    parser.add_argument("--forward-speed15-large-heading-max-step", type=float, default=0.58)
+    parser.add_argument("--forward-speed15-low-pass", type=float, default=0.58)
+    parser.add_argument("--forward-speed15-large-heading-low-pass", type=float, default=0.66)
+    parser.add_argument("--forward-speed15-slow-scale", type=float, default=0.68)
+    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.018)
+    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.7)
+    parser.add_argument("--forward-speed15-parallel-offset-start-norm", type=float, default=0.010)
+    parser.add_argument("--forward-speed15-parallel-heading-max-deg", type=float, default=2.0)
+    parser.add_argument("--forward-speed15-parallel-min-wz", type=float, default=0.14)
+    parser.add_argument("--forward-speed15-parallel-max-wz", type=float, default=0.30)
     parser.add_argument("--forward-align-heading-start-deg", type=float, default=5.0)
     parser.add_argument("--forward-align-heading-full-deg", type=float, default=10.0)
     parser.add_argument("--forward-align-max-wz", type=float, default=0.85)
@@ -245,6 +265,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-gain", type=float, default=0.16)
     parser.add_argument("--forward-prediction-offset-limit-norm", type=float, default=0.008)
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8)
+    parser.add_argument("--no-forward-drift-correction", action="store_true")
+    parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35)
+    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.016)
+    parser.add_argument("--forward-drift-lead-s", type=float, default=0.48)
+    parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035)
+    parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35)
+    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.4)
+    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.46)
+    parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -1039,6 +1068,46 @@ class PlantRowGUI:
             str(args.forward_error_slow_heading_start_deg),
             "--forward-error-slow-heading-full-deg",
             str(args.forward_error_slow_heading_full_deg),
+            "--forward-speed15-start-vx",
+            str(args.forward_speed15_start_vx),
+            "--forward-speed15-full-vx",
+            str(args.forward_speed15_full_vx),
+            "--forward-speed15-lookahead-y-ratio",
+            str(args.forward_speed15_lookahead_y_ratio),
+            "--forward-speed15-near-y-ratio",
+            str(args.forward_speed15_near_y_ratio),
+            "--forward-speed15-near-heading-start-deg",
+            str(args.forward_speed15_near_heading_start_deg),
+            "--forward-speed15-near-heading-full-deg",
+            str(args.forward_speed15_near_heading_full_deg),
+            "--forward-speed15-prediction-gain",
+            str(args.forward_speed15_prediction_gain),
+            "--forward-speed15-max-wz",
+            str(args.forward_speed15_max_wz),
+            "--forward-speed15-large-heading-max-wz",
+            str(args.forward_speed15_large_heading_max_wz),
+            "--forward-speed15-max-step",
+            str(args.forward_speed15_max_step),
+            "--forward-speed15-large-heading-max-step",
+            str(args.forward_speed15_large_heading_max_step),
+            "--forward-speed15-low-pass",
+            str(args.forward_speed15_low_pass),
+            "--forward-speed15-large-heading-low-pass",
+            str(args.forward_speed15_large_heading_low_pass),
+            "--forward-speed15-slow-scale",
+            str(args.forward_speed15_slow_scale),
+            "--forward-speed15-turn-start-norm",
+            str(args.forward_speed15_turn_start_norm),
+            "--forward-speed15-heading-start-deg",
+            str(args.forward_speed15_heading_start_deg),
+            "--forward-speed15-parallel-offset-start-norm",
+            str(args.forward_speed15_parallel_offset_start_norm),
+            "--forward-speed15-parallel-heading-max-deg",
+            str(args.forward_speed15_parallel_heading_max_deg),
+            "--forward-speed15-parallel-min-wz",
+            str(args.forward_speed15_parallel_min_wz),
+            "--forward-speed15-parallel-max-wz",
+            str(args.forward_speed15_parallel_max_wz),
             "--forward-align-heading-start-deg",
             str(args.forward_align_heading_start_deg),
             "--forward-align-heading-full-deg",
@@ -1059,6 +1128,22 @@ class PlantRowGUI:
             str(args.forward_prediction_offset_limit_norm),
             "--forward-prediction-heading-limit-deg",
             str(args.forward_prediction_heading_limit_deg),
+            "--forward-drift-rate-alpha",
+            str(args.forward_drift_rate_alpha),
+            "--forward-drift-rate-start-norm-s",
+            str(args.forward_drift_rate_start_norm_s),
+            "--forward-drift-lead-s",
+            str(args.forward_drift_lead_s),
+            "--forward-drift-offset-limit-norm",
+            str(args.forward_drift_offset_limit_norm),
+            "--forward-heading-drift-rate-alpha",
+            str(args.forward_heading_drift_rate_alpha),
+            "--forward-heading-drift-rate-start-deg-s",
+            str(args.forward_heading_drift_rate_start_deg_s),
+            "--forward-heading-drift-lead-s",
+            str(args.forward_heading_drift_lead_s),
+            "--forward-heading-drift-limit-deg",
+            str(args.forward_heading_drift_limit_deg),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -1122,6 +1207,8 @@ class PlantRowGUI:
             command.append("--low-beam")
         if args.no_control:
             command.append("--no-control")
+        if args.no_forward_drift_correction:
+            command.append("--no-forward-drift-correction")
         if args.no_latest_frame_reader:
             command.append("--no-latest-frame-reader")
         if args.debug:
@@ -1354,6 +1441,8 @@ class PlantRowGUI:
             smoothed_wz = 0.0
             filtered_offset_norm = 0.0
             filtered_heading_deg = 0.0
+            filtered_offset_rate_norm_s = 0.0
+            filtered_heading_rate_deg_s = 0.0
             previous_heading_deg = 0.0
             stable_centerline = None
             lost_frames = 0
@@ -1428,6 +1517,14 @@ class PlantRowGUI:
                 control_args = runner.control_args_for_direction(args, self.direction_mode == "reverse")
 
                 control_point = runner.centerline_control_point(centerline, control_args, image_height=mask.shape[0])
+                control_point = runner.adjust_control_point_for_speed15(
+                    centerline,
+                    control_point,
+                    mask.shape[0],
+                    target_vx,
+                    self.direction_mode == "reverse",
+                    control_args,
+                )
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
@@ -1440,6 +1537,19 @@ class PlantRowGUI:
                     heading_deg = runner.compute_heading_deg(centerline)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
+                    predict_dt_s = process_done - previous_control_ts if previous_control_ts > 0.0 else max(process_s, 1e-3)
+                    offset_rate_norm_s = (filtered_offset_norm - previous_offset_norm) / max(1e-3, predict_dt_s)
+                    heading_rate_deg_s = (filtered_heading_deg - previous_heading_deg) / max(1e-3, predict_dt_s)
+                    filtered_offset_rate_norm_s = runner.smooth_value(
+                        filtered_offset_rate_norm_s,
+                        offset_rate_norm_s,
+                        getattr(args, "forward_drift_rate_alpha", 0.35),
+                    )
+                    filtered_heading_rate_deg_s = runner.smooth_value(
+                        filtered_heading_rate_deg_s,
+                        heading_rate_deg_s,
+                        getattr(args, "forward_heading_drift_rate_alpha", 0.35),
+                    )
                     crossing_reset = (
                         previous_offset_norm * filtered_offset_norm < 0.0
                         and abs(filtered_offset_norm) < float(getattr(control_args, "crossing_reset_norm", 0.10))
@@ -1456,7 +1566,7 @@ class PlantRowGUI:
                     elif precenter_reset:
                         smoothed_wz = 0.0
                         filtered_heading_deg *= 0.25
-                    predict_dt_s = process_done - previous_control_ts if previous_control_ts > 0.0 else max(process_s, 1e-3)
+                    control_args.cruise_vx = target_vx
                     control_offset_norm, control_heading_deg = runner.predict_track_state(
                         filtered_offset_norm,
                         filtered_heading_deg,
@@ -1465,6 +1575,20 @@ class PlantRowGUI:
                         predict_dt_s,
                         frame_age_s,
                         process_s,
+                        control_args,
+                    )
+                    control_offset_norm = runner.apply_centerline_drift_bias(
+                        control_offset_norm,
+                        filtered_offset_rate_norm_s,
+                        target_vx,
+                        self.direction_mode == "reverse",
+                        control_args,
+                    )
+                    control_heading_deg = runner.apply_heading_drift_bias(
+                        control_heading_deg,
+                        filtered_heading_rate_deg_s,
+                        target_vx,
+                        self.direction_mode == "reverse",
                         control_args,
                     )
                     body_cmd, smoothed_wz = runner.compute_track_command(
@@ -1493,6 +1617,8 @@ class PlantRowGUI:
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, 0.0, min(args.heading_filter_alpha, 0.18))
+                    filtered_offset_rate_norm_s = runner.smooth_value(filtered_offset_rate_norm_s, 0.0, 0.30)
+                    filtered_heading_rate_deg_s = runner.smooth_value(filtered_heading_rate_deg_s, 0.0, 0.30)
                     if lost_frames >= args.lost_stop_frames:
                         body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
                     else:
