@@ -536,7 +536,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steer-sign", type=float, default=-1.0, help="转向符号，默认适配 a=左转、d=右转")
     parser.add_argument("--kp-offset", type=float, default=7.0, help="横向偏差比例增益")
     parser.add_argument("--kp-heading", type=float, default=0.08, help="朝向偏差比例增益")
-    parser.add_argument("--heading-deadband-deg", type=float, default=1.5, help="朝向误差小于该角度时不参与转向")
+    parser.add_argument("--heading-deadband-deg", type=float, default=1.0, help="朝向误差小于该角度时不参与转向")
     parser.add_argument("--max-offset-norm", type=float, default=0.055, help="横向偏差超过该比例时强制回中")
     parser.add_argument("--target-center-offset-px", type=float, default=0.0, help="Vehicle reference line offset in image pixels; positive moves right")
     parser.add_argument("--vehicle-direction-angle-deg", type=float, default=0.0, help="Vehicle reference line angle in image degrees; positive tilts top to the right")
@@ -555,7 +555,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045, help="Forward mode offset threshold for gentle steering")
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35, help="Forward mode extra turn limit for large offsets")
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35, help="Forward mode yaw scale near center")
-    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.002, help="Forward mode begins tiny real-time recentering at this offset")
+    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.0010, help="Forward mode begins tiny real-time recentering at this offset")
     parser.add_argument("--forward-immediate-offset-full-norm", type=float, default=0.028, help="Forward mode full tiny recentering by this offset")
     parser.add_argument("--forward-immediate-min-wz", type=float, default=0.05, help="Forward mode minimum tiny recenter yaw")
     parser.add_argument("--forward-immediate-max-wz", type=float, default=0.20, help="Forward mode maximum tiny recenter yaw")
@@ -604,11 +604,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-forward-drift-correction", action="store_true", help="Disable correction when the centerline keeps drifting sideways")
     parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35, help="Low-pass alpha for centerline drift rate")
     parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.012, help="Minimum persistent offset drift rate")
-    parser.add_argument("--forward-drift-lead-s", type=float, default=0.68, help="Prediction lead for persistent centerline drift")
+    parser.add_argument("--forward-drift-lead-s", type=float, default=0.92, help="Prediction lead for persistent centerline drift")
     parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035, help="Maximum added offset from drift correction")
     parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35, help="Low-pass alpha for centerline heading drift rate")
     parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.0, help="Minimum persistent heading drift rate")
-    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.66, help="Prediction lead for persistent heading drift")
+    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.90, help="Prediction lead for persistent heading drift")
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4, help="Maximum added heading from drift correction")
     parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022, help="Post-turn orange-point offset where recentering begins")
     parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0, help="Maximum heading for post-turn offset recentering")
@@ -626,15 +626,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5, help="Opposite yaw as a fraction of heading-based yaw")
     parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22, help="Minimum large-turn counter yaw")
     parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75, help="Maximum large-turn counter yaw")
-    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=2.2, help="Heading where 0.20 m/s slope-based yaw begins")
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=1.0, help="Heading where 0.20 m/s slope-based yaw begins")
     parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0, help="Heading where 0.20 m/s slope-based yaw is fully applied")
     parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.050, help="Slope-based yaw gain around 0.20 m/s")
     parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00, help="Minimum slope-based yaw around 0.20 m/s")
     parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.72, help="Maximum slope-based yaw around 0.20 m/s")
     parser.add_argument("--forward-speed20-heading-offset-weight", type=float, default=0.22, help="How much offset still contributes when 0.20 m/s heading control is active")
-    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.014, help="Offset where 0.20 m/s offset weighting begins")
+    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.004, help="Offset where 0.20 m/s offset weighting begins")
     parser.add_argument("--forward-speed20-offset-full-norm", type=float, default=0.090, help="Offset where 0.20 m/s offset weighting is fully applied")
     parser.add_argument("--forward-speed20-offset-max-weight", type=float, default=0.55, help="Maximum offset weight around 0.20 m/s")
+    parser.add_argument("--no-obstacle-stop", action="store_true", help="Disable stop when the path center is blocked")
+    parser.add_argument("--obstacle-stop-y-start-ratio", type=float, default=0.42, help="Top of center obstacle check band, 0=top 1=bottom")
+    parser.add_argument("--obstacle-stop-y-end-ratio", type=float, default=0.82, help="Bottom of center obstacle check band, 0=top 1=bottom")
+    parser.add_argument("--obstacle-stop-center-width-scale", type=float, default=0.28, help="Checked center corridor width as a fraction of path width")
+    parser.add_argument("--obstacle-stop-min-fill-ratio", type=float, default=0.50, help="Minimum path fill ratio inside the checked center corridor")
+    parser.add_argument("--obstacle-stop-row-hit-ratio", type=float, default=0.40, help="Fraction of sampled rows that must look blocked to stop")
+    parser.add_argument("--obstacle-stop-min-samples", type=int, default=8, help="Minimum sampled rows for obstacle stop")
     parser.add_argument("--lost-stop-frames", type=int, default=12, help="连续多少帧丢线后停车")
     parser.add_argument("--command-timeout-s", type=float, default=0.0, help="超过该时间没有新视觉命令则停车；0 表示不按时间硬停车")
     parser.add_argument("--max-process-s", type=float, default=0.0, help="单帧视觉处理超过该时间则本帧停车；0 表示不按推理耗时硬停车")
@@ -923,6 +930,74 @@ def apply_reverse_near_correction(
     max_wz = max(0.2, float(getattr(args, "reverse_max_wz", getattr(args, "max_wz", 1.5))))
     body_cmd.wz = clamp(body_cmd.wz + add_wz, -max_wz, max_wz)
     return body_cmd
+
+
+def detect_center_obstacle_stop(
+    mask: np.ndarray,
+    centerline: CenterlineResult,
+    args: argparse.Namespace,
+) -> tuple[bool, tuple[int, int, int, int] | None, float]:
+    if bool(getattr(args, "no_obstacle_stop", False)):
+        return False, None, 0.0
+    if mask.ndim != 2 or mask.size == 0 or not centerline.found or centerline.trapezoid is None:
+        return False, None, 0.0
+
+    h, w = mask.shape[:2]
+    y_start_ratio = float(np.clip(getattr(args, "obstacle_stop_y_start_ratio", 0.42), 0.0, 1.0))
+    y_end_ratio = float(np.clip(getattr(args, "obstacle_stop_y_end_ratio", 0.82), 0.0, 1.0))
+    if y_end_ratio <= y_start_ratio:
+        y_end_ratio = min(1.0, y_start_ratio + 0.05)
+    y0 = int(round((h - 1) * y_start_ratio))
+    y1 = int(round((h - 1) * y_end_ratio))
+    if y1 <= y0:
+        return False, None, 0.0
+
+    top_left, top_right, _, bottom_left = centerline.trapezoid
+    top_y = float(top_left[1])
+    bottom_y = float(bottom_left[1])
+    if abs(bottom_y - top_y) < 1.0:
+        return False, None, 0.0
+
+    center_width_scale = float(np.clip(getattr(args, "obstacle_stop_center_width_scale", 0.28), 0.05, 0.8))
+    min_fill_ratio = float(np.clip(getattr(args, "obstacle_stop_min_fill_ratio", 0.55), 0.05, 1.0))
+    min_samples = max(4, int(getattr(args, "obstacle_stop_min_samples", 8)))
+    sample_rows = max(min_samples, int((y1 - y0 + 1) / 6))
+    blocked_rows = 0
+    sampled_rows = 0
+    min_x = w - 1
+    max_x = 0
+
+    for y in np.linspace(y0, y1, num=sample_rows):
+        y_f = float(y)
+        point = centerline_point_at_y(centerline, y_f)
+        if point is None:
+            continue
+        t = float(np.clip((y_f - top_y) / (bottom_y - top_y), 0.0, 1.0))
+        left_x = (1.0 - t) * float(top_left[0]) + t * float(bottom_left[0])
+        right_x = (1.0 - t) * float(top_right[0]) + t * float(centerline.trapezoid[2][0])
+        lane_width = max(8.0, right_x - left_x)
+        center_width = max(6.0, lane_width * center_width_scale)
+        x1 = int(round(np.clip(point[0] - center_width * 0.5, 0.0, w - 1.0)))
+        x2 = int(round(np.clip(point[0] + center_width * 0.5, 0.0, w - 1.0)))
+        if x2 <= x1:
+            continue
+        row = mask[int(round(np.clip(y_f, 0.0, h - 1.0))), x1:x2]
+        if row.size < 3:
+            continue
+        fill_ratio = float(np.count_nonzero(row > 0)) / float(row.size)
+        sampled_rows += 1
+        min_x = min(min_x, x1)
+        max_x = max(max_x, x2)
+        if fill_ratio < min_fill_ratio:
+            blocked_rows += 1
+
+    if sampled_rows < max(3, min_samples // 2):
+        return False, None, 0.0
+
+    blocked_ratio = float(blocked_rows) / float(sampled_rows)
+    blocked = blocked_ratio >= float(np.clip(getattr(args, "obstacle_stop_row_hit_ratio", 0.35), 0.05, 1.0))
+    zone = None if min_x >= max_x else (int(min_x), int(y0), int(max_x), int(y1))
+    return blocked, zone, blocked_ratio
 
 
 def _point_distance(a: tuple[int, int] | None, b: tuple[int, int] | None) -> float:
@@ -1584,6 +1659,8 @@ def make_overlay(
     timing_detail: str = "",
     command_stale: bool = False,
     control_point: tuple[float, float] | None = None,
+    obstacle_blocked: bool = False,
+    obstacle_zone: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
     overlay = frame.copy()
     overlay = draw_extended_centerline(overlay, centerline)
@@ -1592,11 +1669,15 @@ def make_overlay(
         px = int(round(np.clip(control_point[0], 0, frame.shape[1] - 1)))
         py = int(round(np.clip(control_point[1], 0, frame.shape[0] - 1)))
         cv2.circle(overlay, (px, py), 6, (0, 165, 255), -1, cv2.LINE_AA)
+    if obstacle_zone is not None:
+        x1, y1, x2, y2 = obstacle_zone
+        zone_color = (0, 0, 255) if obstacle_blocked else (64, 64, 64)
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), zone_color, 2, cv2.LINE_AA)
 
     h, w = overlay.shape[:2]
     cv2.line(overlay, (0, h - 1), (w - 1, h - 1), (64, 64, 64), 1, cv2.LINE_AA)
 
-    status = "STALE" if command_stale else ("TRACK" if found else "LOST")
+    status = "BLOCKED" if obstacle_blocked else ("STALE" if command_stale else ("TRACK" if found else "LOST"))
     text_color = (0, 0, 0)
     cv2.putText(
         overlay,
@@ -1732,6 +1813,8 @@ def run_with_args(args: argparse.Namespace) -> int:
     lost_frames = 0
     previous_offset_norm = 0.0
     previous_control_ts = 0.0
+    obstacle_blocked = False
+    obstacle_zone: tuple[int, int, int, int] | None = None
 
     try:
         if sender is not None:
@@ -1789,6 +1872,8 @@ def run_with_args(args: argparse.Namespace) -> int:
             offset_px = 0.0
             offset_norm = 0.0
             heading_deg = 0.0
+            obstacle_blocked = False
+            obstacle_zone = None
             mode_snapshot = ros_control.mode_snapshot() if ros_control is not None else {}
             mode_enable = bool(mode_snapshot.get("enable", True))
             mode_reverse = bool(mode_snapshot.get("reverse", False))
@@ -1826,6 +1911,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                 mode_reverse,
                 control_args,
             )
+            obstacle_blocked, obstacle_zone, _ = detect_center_obstacle_stop(mask, centerline, control_args)
             if mode_enable and (not process_too_slow) and control_point is not None:
                 lost_frames = 0
                 target_x = target_center_x(width, reference_args)
@@ -1905,6 +1991,9 @@ def run_with_args(args: argparse.Namespace) -> int:
                         reference_args,
                     )
                     body_cmd = apply_reverse_side_avoidance(body_cmd, centerline, control_point, width, reference_args)
+                if obstacle_blocked:
+                    smoothed_wz = smooth_value(smoothed_wz, 0.0, 0.70)
+                    body_cmd = BodyCommand(gear=effective_gear, vx=0.0, wz=0.0, vy=0.0)
                 previous_offset_norm = filtered_offset_norm
                 previous_heading_deg = filtered_heading_deg
                 previous_control_ts = process_done
@@ -1924,6 +2013,9 @@ def run_with_args(args: argparse.Namespace) -> int:
                         smoothed_wz=smoothed_wz,
                         args=control_args,
                     )
+            if obstacle_blocked:
+                smoothed_wz = smooth_value(smoothed_wz, 0.0, 0.70)
+                body_cmd = BodyCommand(gear=effective_gear, vx=0.0, wz=0.0, vy=0.0)
             body_cmd.gear = effective_gear
             if body_cmd.vx >= 0.0:
                 body_cmd.wz *= float(args.forward_wz_sign)
@@ -1967,6 +2059,8 @@ def run_with_args(args: argparse.Namespace) -> int:
                 timing_detail=timing_detail,
                 command_stale=command_stale,
                 control_point=control_point,
+                obstacle_blocked=obstacle_blocked,
+                obstacle_zone=obstacle_zone,
             )
 
             if ros_bridge is not None:
@@ -1986,7 +2080,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                     ros_bridge.publish(
                         encoded_publish.tobytes(),
                         {
-                            "state": "STALE" if command_stale else ("TRACK" if centerline.found else "LOST"),
+                            "state": "BLOCKED" if obstacle_blocked else ("STALE" if command_stale else ("TRACK" if centerline.found else "LOST")),
                             "backend": backend,
                             "fps": f"{infer_fps:.1f}",
                             "offset_px": f"{offset_px:+.1f}",
@@ -2007,6 +2101,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                             "process_ms": f"{process_s * 1000.0:.0f}",
                             "frame_age_ms": f"{frame_age_s * 1000.0:.0f}",
                             "command_stale": str(command_stale),
+                            "obstacle_blocked": str(obstacle_blocked),
                             "reverse": str(mode_reverse),
                             "drive_enable": str(mode_enable),
                         },

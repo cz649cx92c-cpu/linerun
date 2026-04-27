@@ -204,7 +204,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steer-sign", type=float, default=-1.0)
     parser.add_argument("--kp-offset", type=float, default=7.0)
     parser.add_argument("--kp-heading", type=float, default=0.08)
-    parser.add_argument("--heading-deadband-deg", type=float, default=1.5)
+    parser.add_argument("--heading-deadband-deg", type=float, default=1.0)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
     parser.add_argument("--vehicle-direction-angle-deg", type=float, default=0.0)
@@ -223,7 +223,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35)
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35)
-    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.002)
+    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.0010)
     parser.add_argument("--forward-immediate-offset-full-norm", type=float, default=0.028)
     parser.add_argument("--forward-immediate-min-wz", type=float, default=0.05)
     parser.add_argument("--forward-immediate-max-wz", type=float, default=0.20)
@@ -272,11 +272,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-forward-drift-correction", action="store_true")
     parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35)
     parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.012)
-    parser.add_argument("--forward-drift-lead-s", type=float, default=0.68)
+    parser.add_argument("--forward-drift-lead-s", type=float, default=0.92)
     parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035)
     parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35)
     parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.0)
-    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.66)
+    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.90)
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4)
     parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022)
     parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0)
@@ -294,15 +294,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5)
     parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22)
     parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75)
-    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=2.2)
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=1.0)
     parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0)
     parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.050)
     parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00)
     parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.72)
     parser.add_argument("--forward-speed20-heading-offset-weight", type=float, default=0.22)
-    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.014)
+    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.004)
     parser.add_argument("--forward-speed20-offset-full-norm", type=float, default=0.090)
     parser.add_argument("--forward-speed20-offset-max-weight", type=float, default=0.55)
+    parser.add_argument("--no-obstacle-stop", action="store_true")
+    parser.add_argument("--obstacle-stop-y-start-ratio", type=float, default=0.42)
+    parser.add_argument("--obstacle-stop-y-end-ratio", type=float, default=0.82)
+    parser.add_argument("--obstacle-stop-center-width-scale", type=float, default=0.28)
+    parser.add_argument("--obstacle-stop-min-fill-ratio", type=float, default=0.50)
+    parser.add_argument("--obstacle-stop-row-hit-ratio", type=float, default=0.40)
+    parser.add_argument("--obstacle-stop-min-samples", type=int, default=8)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -1229,6 +1236,18 @@ class PlantRowGUI:
             str(args.forward_speed20_offset_full_norm),
             "--forward-speed20-offset-max-weight",
             str(args.forward_speed20_offset_max_weight),
+            "--obstacle-stop-y-start-ratio",
+            str(args.obstacle_stop_y_start_ratio),
+            "--obstacle-stop-y-end-ratio",
+            str(args.obstacle_stop_y_end_ratio),
+            "--obstacle-stop-center-width-scale",
+            str(args.obstacle_stop_center_width_scale),
+            "--obstacle-stop-min-fill-ratio",
+            str(args.obstacle_stop_min_fill_ratio),
+            "--obstacle-stop-row-hit-ratio",
+            str(args.obstacle_stop_row_hit_ratio),
+            "--obstacle-stop-min-samples",
+            str(args.obstacle_stop_min_samples),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",
@@ -1296,6 +1315,8 @@ class PlantRowGUI:
             command.append("--forward-large-turn-counter-enable")
         if args.no_forward_drift_correction:
             command.append("--no-forward-drift-correction")
+        if args.no_obstacle_stop:
+            command.append("--no-obstacle-stop")
         if args.no_latest_frame_reader:
             command.append("--no-latest-frame-reader")
         if args.debug:
@@ -1598,6 +1619,8 @@ class PlantRowGUI:
                 offset_px = 0.0
                 offset_norm = 0.0
                 heading_deg = 0.0
+                obstacle_blocked = False
+                obstacle_zone = None
                 target_vx = self.current_cruise_vx()
                 if self.direction_mode == "reverse":
                     target_vx = -target_vx
@@ -1612,6 +1635,7 @@ class PlantRowGUI:
                     self.direction_mode == "reverse",
                     control_args,
                 )
+                obstacle_blocked, obstacle_zone, _ = runner.detect_center_obstacle_stop(mask, centerline, control_args)
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
@@ -1697,6 +1721,9 @@ class PlantRowGUI:
                         body_cmd = runner.apply_reverse_side_avoidance(body_cmd, centerline, control_point, width, args)
                         body_cmd.wz *= float(args.reverse_wz_sign)
                         body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
+                    if obstacle_blocked:
+                        smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
+                        body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
                     previous_offset_norm = filtered_offset_norm
                     previous_heading_deg = filtered_heading_deg
                     previous_control_ts = process_done
@@ -1718,6 +1745,9 @@ class PlantRowGUI:
                         if target_vx < 0.0:
                             body_cmd.wz *= float(args.reverse_wz_sign)
                             body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
+                if obstacle_blocked:
+                    smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
+                    body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
 
                 if sender is not None:
                     sender.update(body_cmd, steering_cmd, io_cmd)
@@ -1745,6 +1775,8 @@ class PlantRowGUI:
                         timing_detail=timing_detail,
                         command_stale=process_too_slow or bool(feedback.get("_runtime", {}).get("command_stale", False)),
                         control_point=control_point,
+                        obstacle_blocked=obstacle_blocked,
+                        obstacle_zone=obstacle_zone,
                     )
                     preview = self.prepare_preview(
                         overlay,
