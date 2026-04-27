@@ -223,6 +223,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35)
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35)
+    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.002)
+    parser.add_argument("--forward-immediate-offset-full-norm", type=float, default=0.028)
+    parser.add_argument("--forward-immediate-min-wz", type=float, default=0.05)
+    parser.add_argument("--forward-immediate-max-wz", type=float, default=0.20)
     parser.add_argument("--forward-precenter-norm", type=float, default=0.12)
     parser.add_argument("--forward-precenter-damping", type=float, default=0.92)
     parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08)
@@ -248,8 +252,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-speed15-low-pass", type=float, default=0.58)
     parser.add_argument("--forward-speed15-large-heading-low-pass", type=float, default=0.66)
     parser.add_argument("--forward-speed15-slow-scale", type=float, default=0.68)
-    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.018)
-    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.7)
+    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.014)
+    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.5)
     parser.add_argument("--forward-speed15-parallel-offset-start-norm", type=float, default=0.010)
     parser.add_argument("--forward-speed15-parallel-heading-max-deg", type=float, default=2.0)
     parser.add_argument("--forward-speed15-parallel-min-wz", type=float, default=0.14)
@@ -267,12 +271,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8)
     parser.add_argument("--no-forward-drift-correction", action="store_true")
     parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35)
-    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.016)
-    parser.add_argument("--forward-drift-lead-s", type=float, default=0.48)
+    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.012)
+    parser.add_argument("--forward-drift-lead-s", type=float, default=0.68)
     parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035)
     parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35)
-    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.4)
-    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.46)
+    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.0)
+    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.66)
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4)
     parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022)
     parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0)
@@ -290,11 +294,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5)
     parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22)
     parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75)
-    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=3.0)
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=2.2)
     parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0)
-    parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.035)
+    parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.050)
     parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00)
-    parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.50)
+    parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.72)
+    parser.add_argument("--forward-speed20-heading-offset-weight", type=float, default=0.22)
+    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.014)
+    parser.add_argument("--forward-speed20-offset-full-norm", type=float, default=0.090)
+    parser.add_argument("--forward-speed20-offset-max-weight", type=float, default=0.55)
     parser.add_argument("--lost-stop-frames", type=int, default=12)
     parser.add_argument("--command-timeout-s", type=float, default=0.0)
     parser.add_argument("--max-process-s", type=float, default=0.0)
@@ -1067,6 +1075,14 @@ class PlantRowGUI:
             str(args.forward_large_turn_boost),
             "--forward-small-turn-scale",
             str(args.forward_small_turn_scale),
+            "--forward-immediate-offset-start-norm",
+            str(args.forward_immediate_offset_start_norm),
+            "--forward-immediate-offset-full-norm",
+            str(args.forward_immediate_offset_full_norm),
+            "--forward-immediate-min-wz",
+            str(args.forward_immediate_min_wz),
+            "--forward-immediate-max-wz",
+            str(args.forward_immediate_max_wz),
             "--forward-precenter-norm",
             str(args.forward_precenter_norm),
             "--forward-precenter-damping",
@@ -1205,6 +1221,14 @@ class PlantRowGUI:
             str(args.forward_speed20_heading_min_wz),
             "--forward-speed20-heading-max-wz",
             str(args.forward_speed20_heading_max_wz),
+            "--forward-speed20-heading-offset-weight",
+            str(args.forward_speed20_heading_offset_weight),
+            "--forward-speed20-offset-start-norm",
+            str(args.forward_speed20_offset_start_norm),
+            "--forward-speed20-offset-full-norm",
+            str(args.forward_speed20_offset_full_norm),
+            "--forward-speed20-offset-max-weight",
+            str(args.forward_speed20_offset_max_weight),
             "--lost-stop-frames",
             str(args.lost_stop_frames),
             "--command-timeout-s",

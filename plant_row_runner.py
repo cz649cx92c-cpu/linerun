@@ -555,6 +555,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045, help="Forward mode offset threshold for gentle steering")
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35, help="Forward mode extra turn limit for large offsets")
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35, help="Forward mode yaw scale near center")
+    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.002, help="Forward mode begins tiny real-time recentering at this offset")
+    parser.add_argument("--forward-immediate-offset-full-norm", type=float, default=0.028, help="Forward mode full tiny recentering by this offset")
+    parser.add_argument("--forward-immediate-min-wz", type=float, default=0.05, help="Forward mode minimum tiny recenter yaw")
+    parser.add_argument("--forward-immediate-max-wz", type=float, default=0.20, help="Forward mode maximum tiny recenter yaw")
     parser.add_argument("--forward-precenter-norm", type=float, default=0.12, help="Forward mode begins straightening before crossing center")
     parser.add_argument("--forward-precenter-damping", type=float, default=0.92, help="Forward mode yaw damping while approaching center")
     parser.add_argument("--forward-speed-turn-reference-vx", type=float, default=0.08, help="Forward mode speed used as neutral turn scale")
@@ -580,8 +584,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-speed15-low-pass", type=float, default=0.58, help="Yaw smoothing alpha around 0.15 m/s")
     parser.add_argument("--forward-speed15-large-heading-low-pass", type=float, default=0.66, help="Yaw smoothing alpha for large heading around 0.15 m/s")
     parser.add_argument("--forward-speed15-slow-scale", type=float, default=0.68, help="Speed scale while turning around 0.15 m/s")
-    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.018, help="Offset where 0.15 m/s early turn begins")
-    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.7, help="Heading where 0.15 m/s early turn begins")
+    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.014, help="Offset where 0.15 m/s early turn begins")
+    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.5, help="Heading where 0.15 m/s early turn begins")
     parser.add_argument("--forward-speed15-parallel-offset-start-norm", type=float, default=0.010, help="Parallel offset where 0.15 m/s recentering begins")
     parser.add_argument("--forward-speed15-parallel-heading-max-deg", type=float, default=2.0, help="Maximum heading for parallel recentering")
     parser.add_argument("--forward-speed15-parallel-min-wz", type=float, default=0.14, help="Minimum yaw for parallel recentering")
@@ -599,12 +603,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8, help="Forward mode maximum added predicted heading error")
     parser.add_argument("--no-forward-drift-correction", action="store_true", help="Disable correction when the centerline keeps drifting sideways")
     parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35, help="Low-pass alpha for centerline drift rate")
-    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.016, help="Minimum persistent offset drift rate")
-    parser.add_argument("--forward-drift-lead-s", type=float, default=0.48, help="Prediction lead for persistent centerline drift")
+    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.012, help="Minimum persistent offset drift rate")
+    parser.add_argument("--forward-drift-lead-s", type=float, default=0.68, help="Prediction lead for persistent centerline drift")
     parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035, help="Maximum added offset from drift correction")
     parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35, help="Low-pass alpha for centerline heading drift rate")
-    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.4, help="Minimum persistent heading drift rate")
-    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.46, help="Prediction lead for persistent heading drift")
+    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.0, help="Minimum persistent heading drift rate")
+    parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.66, help="Prediction lead for persistent heading drift")
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4, help="Maximum added heading from drift correction")
     parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022, help="Post-turn orange-point offset where recentering begins")
     parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0, help="Maximum heading for post-turn offset recentering")
@@ -622,11 +626,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5, help="Opposite yaw as a fraction of heading-based yaw")
     parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22, help="Minimum large-turn counter yaw")
     parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75, help="Maximum large-turn counter yaw")
-    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=3.0, help="Heading where 0.20 m/s slope-based yaw begins")
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=2.2, help="Heading where 0.20 m/s slope-based yaw begins")
     parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0, help="Heading where 0.20 m/s slope-based yaw is fully applied")
-    parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.035, help="Slope-based yaw gain around 0.20 m/s")
+    parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.050, help="Slope-based yaw gain around 0.20 m/s")
     parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00, help="Minimum slope-based yaw around 0.20 m/s")
-    parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.50, help="Maximum slope-based yaw around 0.20 m/s")
+    parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.72, help="Maximum slope-based yaw around 0.20 m/s")
+    parser.add_argument("--forward-speed20-heading-offset-weight", type=float, default=0.22, help="How much offset still contributes when 0.20 m/s heading control is active")
+    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.014, help="Offset where 0.20 m/s offset weighting begins")
+    parser.add_argument("--forward-speed20-offset-full-norm", type=float, default=0.090, help="Offset where 0.20 m/s offset weighting is fully applied")
+    parser.add_argument("--forward-speed20-offset-max-weight", type=float, default=0.55, help="Maximum offset weight around 0.20 m/s")
     parser.add_argument("--lost-stop-frames", type=int, default=12, help="连续多少帧丢线后停车")
     parser.add_argument("--command-timeout-s", type=float, default=0.0, help="超过该时间没有新视觉命令则停车；0 表示不按时间硬停车")
     parser.add_argument("--max-process-s", type=float, default=0.0, help="单帧视觉处理超过该时间则本帧停车；0 表示不按推理耗时硬停车")
@@ -829,7 +837,7 @@ def control_args_for_direction(args: argparse.Namespace, reverse: bool) -> argpa
     tuned.control_lookahead_ratio = float(getattr(args, "reverse_control_lookahead_ratio", 0.45))
     tuned.crossing_reset_norm = float(getattr(args, "reverse_crossing_reset_norm", 0.15))
     tuned.heading_turn_gain = float(getattr(args, "reverse_heading_turn_gain", 0.055))
-    tuned.disable_offset_heading_protection = True
+    tuned.disable_offset_heading_protection = False
     return tuned
 
 
@@ -1019,7 +1027,7 @@ def adjust_control_point_for_speed15(
     reverse: bool,
     args: argparse.Namespace,
 ) -> tuple[float, float] | None:
-    if reverse or control_point is None or not centerline.found or image_height <= 1:
+    if control_point is None or not centerline.found or image_height <= 1:
         return control_point
     amount = speed15_amount_for_vx(cruise_vx, args)
     if amount <= 0.0:
@@ -1045,7 +1053,7 @@ def apply_centerline_drift_bias(
     reverse: bool,
     args: argparse.Namespace,
 ) -> float:
-    if reverse or bool(getattr(args, "no_forward_drift_correction", False)):
+    if bool(getattr(args, "no_forward_drift_correction", False)):
         return offset_norm
     if abs(float(cruise_vx)) <= 1e-6:
         return offset_norm
@@ -1071,7 +1079,7 @@ def apply_heading_drift_bias(
     reverse: bool,
     args: argparse.Namespace,
 ) -> float:
-    if reverse or bool(getattr(args, "no_forward_drift_correction", False)):
+    if bool(getattr(args, "no_forward_drift_correction", False)):
         return heading_deg
     if abs(float(cruise_vx)) <= 1e-6:
         return heading_deg
@@ -1149,11 +1157,12 @@ def compute_track_command(
     previous_offset_norm: float = 0.0,
 ) -> tuple[BodyCommand, float]:
     offset_abs = abs(offset_norm)
+    motion_vx = abs(float(cruise_vx))
     speed15_amount = 0.0
     speed20_amount = 0.0
-    if cruise_vx > 0.0:
-        speed15_amount = speed15_amount_for_vx(cruise_vx, args)
-        speed20_amount = speed20_amount_for_vx(cruise_vx, args)
+    if motion_vx > 0.0:
+        speed15_amount = speed15_amount_for_vx(motion_vx, args)
+        speed20_amount = speed20_amount_for_vx(motion_vx, args)
     recenter_mode = offset_abs > float(args.max_offset_norm)
     heading_for_control = 0.0 if abs(heading_deg) < float(args.heading_deadband_deg) else heading_deg
     heading_abs = abs(heading_for_control)
@@ -1188,10 +1197,11 @@ def compute_track_command(
     )
     parallel_recenter_wz = 0.0
     exit_recenter_wz = 0.0
+    immediate_recenter_wz = 0.0
 
     # With slow inference, corrections must be short. Once the line is close to
     # center, decay yaw quickly so the chassis straightens before the next frame.
-    if offset_abs < 0.035 and heading_abs < 2.2:
+    if offset_abs < 0.008 and heading_abs < 0.6:
         raw_wz = 0.0
     elif heading_align_amount > 0.0:
         offset_weight = 1.0 - 0.75 * heading_align_amount
@@ -1222,7 +1232,15 @@ def compute_track_command(
         small_offset_norm = float(getattr(args, "forward_small_offset_norm", 0.045))
         if offset_abs < small_offset_norm and heading_abs < 4.0:
             blend = offset_abs / max(1e-6, small_offset_norm)
-            raw_wz *= float(getattr(args, "forward_small_turn_scale", 0.55)) + 0.35 * blend
+            raw_wz *= float(getattr(args, "forward_small_turn_scale", 0.55)) + 0.55 * blend
+        immediate_start = float(getattr(args, "forward_immediate_offset_start_norm", 0.003))
+        immediate_full = float(getattr(args, "forward_immediate_offset_full_norm", 0.028))
+        if motion_vx > 0.0 and offset_abs >= immediate_start and heading_abs <= 6.0:
+            immediate_amount = linear_ramp(offset_abs, immediate_start, max(immediate_start + 1e-6, immediate_full))
+            immediate_min = abs(float(getattr(args, "forward_immediate_min_wz", 0.05)))
+            immediate_max = abs(float(getattr(args, "forward_immediate_max_wz", 0.20)))
+            immediate_mag = immediate_min + immediate_amount * max(0.0, immediate_max - immediate_min)
+            immediate_recenter_wz = math.copysign(immediate_mag, args.steer_sign * offset_norm)
         if speed15_amount > 0.0:
             early_offset = float(getattr(args, "forward_speed15_turn_start_norm", 0.026))
             early_heading = float(getattr(args, "forward_speed15_heading_start_deg", 1.1))
@@ -1251,14 +1269,26 @@ def compute_track_command(
             exit_mag = min_wz + amount * max(0.0, max_wz - min_wz)
             exit_recenter_wz = math.copysign(exit_mag, args.steer_sign * offset_norm)
         if speed20_heading_amount > 0.0:
-            slope_raw = args.steer_sign * float(getattr(args, "forward_speed20_heading_wz_per_deg", 0.055)) * heading_deg
-            min_wz = abs(float(getattr(args, "forward_speed20_heading_min_wz", 0.28)))
-            max_wz = abs(float(getattr(args, "forward_speed20_heading_max_wz", 0.95)))
+            slope_raw = args.steer_sign * float(getattr(args, "forward_speed20_heading_wz_per_deg", 0.050)) * heading_deg
+            base_offset_weight = float(getattr(args, "forward_speed20_heading_offset_weight", 0.22))
+            max_offset_weight = float(getattr(args, "forward_speed20_offset_max_weight", 0.55))
+            offset_weight = base_offset_weight + (max_offset_weight - base_offset_weight) * linear_ramp(
+                offset_abs,
+                float(getattr(args, "forward_speed20_offset_start_norm", 0.020)),
+                float(getattr(args, "forward_speed20_offset_full_norm", 0.090)),
+            )
+            slope_raw += (
+                args.steer_sign
+                * offset_weight
+                * float(args.kp_offset)
+                * offset_norm
+            )
+            min_wz = abs(float(getattr(args, "forward_speed20_heading_min_wz", 0.00)))
+            max_wz = abs(float(getattr(args, "forward_speed20_heading_max_wz", 0.72)))
             if 0.0 < abs(slope_raw) < min_wz:
                 slope_raw = math.copysign(min_wz, slope_raw)
             slope_raw = clamp(slope_raw, -max_wz, max_wz)
-            if abs(slope_raw) > abs(raw_wz):
-                raw_wz = (1.0 - speed20_heading_amount) * raw_wz + speed20_heading_amount * slope_raw
+            raw_wz = (1.0 - speed20_heading_amount) * raw_wz + speed20_heading_amount * slope_raw
 
     searching_forward = (not disable_offset_heading_protection) and (offset_abs > 0.22 or heading_abs > 14.0)
     if searching_forward:
@@ -1304,6 +1334,8 @@ def compute_track_command(
         speed15_limit = min(float(args.max_wz), speed15_limit)
         turn_limit = (1.0 - speed15_amount) * turn_limit + speed15_amount * min(turn_limit, speed15_limit)
     target_wz = clamp(raw_wz, -turn_limit, turn_limit)
+    if immediate_recenter_wz != 0.0 and abs(target_wz) < abs(immediate_recenter_wz):
+        target_wz = clamp(immediate_recenter_wz, -turn_limit, turn_limit)
     if (
         speed20_amount > 0.0
         and cruise_vx > 0.0
@@ -1316,6 +1348,7 @@ def compute_track_command(
         target_wz *= (1.0 - speed20_amount) + speed20_amount * damping
     elif (
         bool(getattr(args, "forward_large_turn_counter_enable", True))
+        and speed20_amount <= 0.0
         and cruise_vx > 0.0
         and previous_offset_norm * offset_norm > 0.0
         and abs(offset_norm) < abs(previous_offset_norm)
