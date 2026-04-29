@@ -204,7 +204,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steer-sign", type=float, default=-1.0)
     parser.add_argument("--kp-offset", type=float, default=7.0)
     parser.add_argument("--kp-heading", type=float, default=0.08)
-    parser.add_argument("--heading-deadband-deg", type=float, default=1.0)
+    parser.add_argument("--heading-deadband-deg", type=float, default=0.0)
     parser.add_argument("--max-offset-norm", type=float, default=0.055)
     parser.add_argument("--target-center-offset-px", type=float, default=0.0)
     parser.add_argument("--vehicle-direction-angle-deg", type=float, default=0.0)
@@ -223,7 +223,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-small-offset-norm", type=float, default=0.045)
     parser.add_argument("--forward-large-turn-boost", type=float, default=0.35)
     parser.add_argument("--forward-small-turn-scale", type=float, default=0.35)
-    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.0010)
+    parser.add_argument("--forward-immediate-offset-start-norm", type=float, default=0.0)
     parser.add_argument("--forward-immediate-offset-full-norm", type=float, default=0.028)
     parser.add_argument("--forward-immediate-min-wz", type=float, default=0.05)
     parser.add_argument("--forward-immediate-max-wz", type=float, default=0.20)
@@ -252,8 +252,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-speed15-low-pass", type=float, default=0.58)
     parser.add_argument("--forward-speed15-large-heading-low-pass", type=float, default=0.66)
     parser.add_argument("--forward-speed15-slow-scale", type=float, default=0.68)
-    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.014)
-    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.5)
+    parser.add_argument("--forward-speed15-turn-start-norm", type=float, default=0.0)
+    parser.add_argument("--forward-speed15-heading-start-deg", type=float, default=0.0)
     parser.add_argument("--forward-speed15-parallel-offset-start-norm", type=float, default=0.010)
     parser.add_argument("--forward-speed15-parallel-heading-max-deg", type=float, default=2.0)
     parser.add_argument("--forward-speed15-parallel-min-wz", type=float, default=0.14)
@@ -271,13 +271,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-prediction-heading-limit-deg", type=float, default=0.8)
     parser.add_argument("--no-forward-drift-correction", action="store_true")
     parser.add_argument("--forward-drift-rate-alpha", type=float, default=0.35)
-    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.012)
+    parser.add_argument("--forward-drift-rate-start-norm-s", type=float, default=0.0)
     parser.add_argument("--forward-drift-lead-s", type=float, default=0.92)
     parser.add_argument("--forward-drift-offset-limit-norm", type=float, default=0.035)
+    parser.add_argument("--forward-drift-counter-min-offset-norm", type=float, default=0.004)
     parser.add_argument("--forward-heading-drift-rate-alpha", type=float, default=0.35)
-    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=1.0)
+    parser.add_argument("--forward-heading-drift-rate-start-deg-s", type=float, default=0.0)
     parser.add_argument("--forward-heading-drift-lead-s", type=float, default=0.90)
     parser.add_argument("--forward-heading-drift-limit-deg", type=float, default=3.4)
+    parser.add_argument("--forward-heading-counter-min-deg", type=float, default=0.30)
     parser.add_argument("--forward-exit-offset-start-norm", type=float, default=0.022)
     parser.add_argument("--forward-exit-heading-max-deg", type=float, default=4.0)
     parser.add_argument("--forward-exit-min-wz", type=float, default=0.12)
@@ -294,13 +296,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--forward-large-turn-counter-heading-scale", type=float, default=0.5)
     parser.add_argument("--forward-large-turn-counter-min-wz", type=float, default=0.22)
     parser.add_argument("--forward-large-turn-counter-max-wz", type=float, default=0.75)
-    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=1.0)
+    parser.add_argument("--forward-speed20-heading-start-deg", type=float, default=0.0)
     parser.add_argument("--forward-speed20-heading-full-deg", type=float, default=14.0)
     parser.add_argument("--forward-speed20-heading-wz-per-deg", type=float, default=0.050)
     parser.add_argument("--forward-speed20-heading-min-wz", type=float, default=0.00)
     parser.add_argument("--forward-speed20-heading-max-wz", type=float, default=0.72)
     parser.add_argument("--forward-speed20-heading-offset-weight", type=float, default=0.22)
-    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.004)
+    parser.add_argument("--forward-speed20-offset-start-norm", type=float, default=0.0)
     parser.add_argument("--forward-speed20-offset-full-norm", type=float, default=0.090)
     parser.add_argument("--forward-speed20-offset-max-weight", type=float, default=0.55)
     parser.add_argument("--no-obstacle-stop", action="store_true")
@@ -1180,6 +1182,8 @@ class PlantRowGUI:
             str(args.forward_drift_lead_s),
             "--forward-drift-offset-limit-norm",
             str(args.forward_drift_offset_limit_norm),
+            "--forward-drift-counter-min-offset-norm",
+            str(args.forward_drift_counter_min_offset_norm),
             "--forward-heading-drift-rate-alpha",
             str(args.forward_heading_drift_rate_alpha),
             "--forward-heading-drift-rate-start-deg-s",
@@ -1188,6 +1192,8 @@ class PlantRowGUI:
             str(args.forward_heading_drift_lead_s),
             "--forward-heading-drift-limit-deg",
             str(args.forward_heading_drift_limit_deg),
+            "--forward-heading-counter-min-deg",
+            str(args.forward_heading_counter_min_deg),
             "--forward-exit-offset-start-norm",
             str(args.forward_exit_offset_start_norm),
             "--forward-exit-heading-max-deg",
