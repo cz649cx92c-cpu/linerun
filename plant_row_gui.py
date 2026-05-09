@@ -338,7 +338,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse-turn-scale", type=float, default=0.8)
     parser.add_argument("--reverse-kp-offset", type=float, default=9.0)
     parser.add_argument("--reverse-kp-heading", type=float, default=0.08)
-    parser.add_argument("--reverse-max-wz", type=float, default=2.0)
+    parser.add_argument("--reverse-max-wz", type=float, default=4.5)
+    parser.add_argument("--reverse-speed-linear-full-wz", type=float, default=4.0)
+    parser.add_argument("--reverse-speed-linear-min-scale", type=float, default=0.35)
+    parser.add_argument("--reverse-force-turn-test", action="store_true")
+    parser.add_argument("--reverse-force-turn-threshold-norm", type=float, default=0.015)
+    parser.add_argument("--reverse-force-turn-wz", type=float, default=1.60)
     parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.62)
     parser.add_argument("--reverse-crossing-reset-norm", type=float, default=0.15)
     parser.add_argument("--reverse-side-avoid-gain", type=float, default=2.2)
@@ -1276,6 +1281,10 @@ class PlantRowGUI:
             str(args.reverse_kp_heading),
             "--reverse-max-wz",
             str(args.reverse_max_wz),
+            "--reverse-force-turn-threshold-norm",
+            str(args.reverse_force_turn_threshold_norm),
+            "--reverse-force-turn-wz",
+            str(args.reverse_force_turn_wz),
             "--reverse-control-lookahead-ratio",
             str(args.reverse_control_lookahead_ratio),
             "--reverse-crossing-reset-norm",
@@ -1311,6 +1320,8 @@ class PlantRowGUI:
             "--ros-preview-height",
             str(min(self.video_target_height, 450)),
         ]
+        if args.reverse_force_turn_test:
+            command.append("--reverse-force-turn-test")
         if args.require_npu:
             command.append("--require-npu")
         if args.low_beam:
@@ -1561,6 +1572,7 @@ class PlantRowGUI:
             stable_centerline = None
             lost_frames = 0
             previous_offset_norm = 0.0
+            previous_reverse_error_norm = 0.0
             previous_control_ts = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
@@ -1642,6 +1654,9 @@ class PlantRowGUI:
                     control_args,
                 )
                 obstacle_blocked, obstacle_zone, _ = runner.detect_center_obstacle_stop(mask, centerline, control_args)
+                if self.direction_mode == "reverse":
+                    obstacle_blocked = False
+                    obstacle_zone = None
                 if (not process_too_slow) and control_point is not None:
                     lost_frames = 0
                     target_offset_px = self.current_target_center_offset_px()
@@ -1717,16 +1732,22 @@ class PlantRowGUI:
                         previous_offset_norm=previous_offset_norm,
                     )
                     if target_vx < 0.0:
-                        body_cmd = runner.apply_reverse_near_correction(
-                            body_cmd,
+                        body_cmd, smoothed_wz, previous_reverse_error_norm = runner.compute_simple_reverse_track_command(
                             centerline,
                             width,
-                            target_offset_px,
-                            args,
+                            mask.shape[0],
+                            target_vx,
+                            smoothed_wz,
+                            previous_reverse_error_norm,
+                            argparse.Namespace(
+                                target_center_offset_px=target_offset_px,
+                                vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
+                            ),
+                            control_args,
                         )
-                        body_cmd = runner.apply_reverse_side_avoidance(body_cmd, centerline, control_point, width, args)
                         body_cmd.wz *= float(args.reverse_wz_sign)
-                        body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
+                    else:
+                        previous_reverse_error_norm = 0.0
                     if obstacle_blocked:
                         smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                         body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
@@ -1734,6 +1755,7 @@ class PlantRowGUI:
                     previous_heading_deg = filtered_heading_deg
                     previous_control_ts = process_done
                 else:
+                    previous_reverse_error_norm = 0.0
                     lost_frames += 1
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
@@ -1750,7 +1772,6 @@ class PlantRowGUI:
                         )
                         if target_vx < 0.0:
                             body_cmd.wz *= float(args.reverse_wz_sign)
-                            body_cmd.wz *= float(runner.clamp(args.reverse_turn_scale, 0.05, 1.0))
                 if obstacle_blocked:
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                     body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
