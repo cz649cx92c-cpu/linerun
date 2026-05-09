@@ -536,7 +536,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse", action="store_true", help="独立运行时直接进入倒车模式，不依赖 ROS drive_mode")
     parser.add_argument("--max-vx", type=float, default=0.35)
     parser.add_argument("--max-wz", type=float, default=1.6, help="最大角速度 deg/s")
-    parser.add_argument("--min-effective-wz", type=float, default=0.20, help="最小有效角速度补偿，非零小转向会被抬到该值")
+    parser.add_argument("--min-effective-wz", type=float, default=1.20, help="最小有效角速度补偿，非零小转向会被抬到该值")
     parser.add_argument("--forward-search-raw-limit", type=float, default=1.25, help="前进大偏差时 raw wz 的最大限幅")
     parser.add_argument("--reverse-search-raw-limit", type=float, default=1.45, help="倒车大偏差时 raw wz 的最大限幅")
     parser.add_argument("--forward-search-turn-limit", type=float, default=1.35, help="前进大偏差时允许的最大转向")
@@ -702,7 +702,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse-kp-offset", type=float, default=9.0, help="Reverse mode lateral gain")
     parser.add_argument("--reverse-kp-heading", type=float, default=0.08, help="Reverse mode heading gain")
     parser.add_argument("--reverse-max-wz", type=float, default=4.5, help="Reverse mode max yaw")
-    parser.add_argument("--reverse-min-effective-wz", type=float, default=0.20, help="Reverse mode minimum effective yaw compensation")
+    parser.add_argument("--reverse-min-effective-wz", type=float, default=1.20, help="Reverse mode minimum effective yaw compensation")
     parser.add_argument("--reverse-control-lookahead-ratio", type=float, default=0.78, help="Reverse mode control lookahead")
     parser.add_argument("--reverse-crossing-reset-norm", type=float, default=0.15, help="Reverse mode crossing reset threshold")
     parser.add_argument("--reverse-side-avoid-gain", type=float, default=2.2, help="Reverse mode side clearance avoidance gain")
@@ -879,7 +879,7 @@ def control_args_for_direction(args: argparse.Namespace, reverse: bool) -> argpa
     tuned.kp_offset = float(getattr(args, "reverse_kp_offset", 9.0))
     tuned.kp_heading = float(getattr(args, "reverse_kp_heading", 0.14))
     tuned.max_wz = float(getattr(args, "reverse_max_wz", 1.5))
-    tuned.min_effective_wz = float(getattr(args, "reverse_min_effective_wz", getattr(args, "min_effective_wz", 0.12)))
+    tuned.min_effective_wz = float(getattr(args, "reverse_min_effective_wz", getattr(args, "min_effective_wz", 1.20)))
     tuned.control_lookahead_ratio = float(getattr(args, "reverse_control_lookahead_ratio", 0.78))
     tuned.control_point_near_y_ratio = float(getattr(args, "reverse_control_point_y_ratio", 0.54))
     tuned.crossing_reset_norm = float(getattr(args, "reverse_crossing_reset_norm", 0.15))
@@ -1168,7 +1168,7 @@ def compute_simple_reverse_track_command(
 
     max_wz = max(0.2, float(getattr(args, "reverse_max_wz", getattr(args, "max_wz", 1.5))))
     smoothed_wz = clamp(desired_geom_wz, -max_wz, max_wz)
-    min_effective_wz = max(0.0, float(getattr(args, "min_effective_wz", getattr(args, "reverse_min_effective_wz", 0.12))))
+    min_effective_wz = max(0.0, float(getattr(args, "min_effective_wz", getattr(args, "reverse_min_effective_wz", 1.20))))
     active_hold_error_norm = max(
         1e-4,
         float(getattr(args, "reverse_active_hold_error_norm", 0.0012)),
@@ -1630,7 +1630,7 @@ def compute_track_command(
         if reverse_mode:
             immediate_start = float(getattr(args, "reverse_immediate_offset_start_norm", 0.002))
             immediate_full = float(getattr(args, "reverse_immediate_offset_full_norm", 0.020))
-            immediate_min = abs(float(getattr(args, "reverse_immediate_min_wz", max(float(getattr(args, "min_effective_wz", 0.12)), 0.14))))
+            immediate_min = abs(float(getattr(args, "reverse_immediate_min_wz", max(float(getattr(args, "min_effective_wz", 1.20)), 0.14))))
             immediate_max = abs(float(getattr(args, "reverse_immediate_max_wz", 0.34)))
         if motion_vx > 0.0 and offset_abs >= immediate_start:
             immediate_amount = linear_ramp(offset_abs, immediate_start, max(immediate_start + 1e-6, immediate_full))
@@ -1840,7 +1840,7 @@ def compute_track_command(
         smoothed_wz = smooth_value(smoothed_wz, 0.0, 0.78)
     if target_wz == 0.0 and abs(smoothed_wz) < 0.18:
         smoothed_wz = 0.0
-    min_effective_wz = max(0.0, float(getattr(args, "min_effective_wz", 0.12)))
+    min_effective_wz = max(0.0, float(getattr(args, "min_effective_wz", 1.20)))
     if target_wz != 0.0 and 0.0 < abs(smoothed_wz) < min_effective_wz:
         smoothed_wz = math.copysign(min_effective_wz, smoothed_wz)
 
@@ -1932,7 +1932,7 @@ def compute_search_command(
         cruise_vx if abs(cruise_vx) > 1e-6 else 1.0,
     )
     wz = clamp(smoothed_wz, -1.2, 1.2)
-    if abs(wz) < 0.20:
+    if abs(wz) < 1.20:
         wz = 0.0
     return BodyCommand(
         gear=args.gear,
@@ -2108,11 +2108,13 @@ def make_overlay(
         2,
         cv2.LINE_AA,
     )
-    steer_origin = (42, 154)
+    steer_base_origin = (42, 154)
     steer_length = 56
     steer_tip = 0.32
     steer_color = (0, 0, 255)
     steer_text = f"STEER {display_wz:+.2f}"
+    steer_origin = steer_base_origin
+    blue_line_x = int(round(np.clip((w * 0.5) + target_center_offset_px, 0, w - 1)))
     if display_wz > 1e-3:
         cv2.arrowedLine(
             overlay,
@@ -2125,6 +2127,10 @@ def make_overlay(
             steer_tip,
         )
     elif display_wz < -1e-3:
+        steer_origin = (
+            int(np.clip(blue_line_x + 28, steer_length + 18, w - 18)),
+            steer_base_origin[1],
+        )
         cv2.arrowedLine(
             overlay,
             steer_origin,
@@ -2149,7 +2155,10 @@ def make_overlay(
     cv2.putText(
         overlay,
         steer_text,
-        (steer_origin[0] + 22, steer_origin[1] - steer_length // 2 + 6),
+        (
+            int(np.clip(steer_origin[0] + 22, 8, max(8, w - 180))),
+            steer_origin[1] - steer_length // 2 + 6,
+        ),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.62,
         steer_color,
@@ -2495,8 +2504,8 @@ def run_with_args(args: argparse.Namespace) -> int:
             else:
                 body_cmd.wz *= float(args.reverse_wz_sign)
             effective_min_wz = max(
-                float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 0.20))),
-                float(getattr(args, "min_effective_wz", 0.20)),
+                float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 1.20))),
+                float(getattr(args, "min_effective_wz", 1.20)),
             )
             body_cmd.wz = enforce_min_effective_wz_value(body_cmd.wz, effective_min_wz)
 

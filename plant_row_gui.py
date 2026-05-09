@@ -1781,8 +1781,8 @@ class PlantRowGUI:
                     body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
 
                 effective_min_wz = max(
-                    float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 0.20))),
-                    float(getattr(args, "min_effective_wz", 0.20)),
+                    float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 1.20))),
+                    float(getattr(args, "min_effective_wz", 1.20)),
                 )
                 body_cmd.wz = runner.enforce_min_effective_wz_value(body_cmd.wz, effective_min_wz)
 
