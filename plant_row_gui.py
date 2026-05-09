@@ -1566,15 +1566,12 @@ class PlantRowGUI:
             smoothed_wz = 0.0
             filtered_offset_norm = 0.0
             filtered_heading_deg = 0.0
-            filtered_offset_rate_norm_s = 0.0
-            filtered_heading_rate_deg_s = 0.0
             previous_heading_deg = 0.0
             stable_centerline = None
             lost_frames = 0
             previous_offset_norm = 0.0
             previous_reverse_error_norm = 0.0
             reverse_drift_streak = 0
-            previous_control_ts = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
             last_timing_log_ts = 0.0
@@ -1646,14 +1643,6 @@ class PlantRowGUI:
                 control_args = runner.control_args_for_direction(args, self.direction_mode == "reverse")
 
                 control_point = runner.centerline_control_point(centerline, control_args, image_height=mask.shape[0])
-                control_point = runner.adjust_control_point_for_speed15(
-                    centerline,
-                    control_point,
-                    mask.shape[0],
-                    target_vx,
-                    self.direction_mode == "reverse",
-                    control_args,
-                )
                 obstacle_blocked, obstacle_zone, _ = runner.detect_center_obstacle_stop(mask, centerline, control_args)
                 if self.direction_mode == "reverse":
                     obstacle_blocked = False
@@ -1670,93 +1659,34 @@ class PlantRowGUI:
                     heading_deg = runner.compute_heading_deg(centerline)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, offset_norm, args.offset_filter_alpha)
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, heading_deg, args.heading_filter_alpha)
-                    predict_dt_s = process_done - previous_control_ts if previous_control_ts > 0.0 else max(process_s, 1e-3)
-                    offset_rate_norm_s = (filtered_offset_norm - previous_offset_norm) / max(1e-3, predict_dt_s)
-                    heading_rate_deg_s = (filtered_heading_deg - previous_heading_deg) / max(1e-3, predict_dt_s)
-                    filtered_offset_rate_norm_s = runner.smooth_value(
-                        filtered_offset_rate_norm_s,
-                        offset_rate_norm_s,
-                        getattr(args, "forward_drift_rate_alpha", 0.35),
-                    )
-                    filtered_heading_rate_deg_s = runner.smooth_value(
-                        filtered_heading_rate_deg_s,
-                        heading_rate_deg_s,
-                        getattr(args, "forward_heading_drift_rate_alpha", 0.35),
-                    )
                     crossing_reset = (
                         previous_offset_norm * filtered_offset_norm < 0.0
                         and abs(filtered_offset_norm) < float(getattr(control_args, "crossing_reset_norm", 0.10))
                     )
-                    precenter_reset = (
-                        self.direction_mode != "reverse"
-                        and abs(filtered_offset_norm) < float(getattr(args, "forward_precenter_norm", 0.075))
-                        and abs(filtered_offset_norm) < abs(previous_offset_norm)
-                        and previous_offset_norm * filtered_offset_norm > 0.0
-                    )
                     if crossing_reset:
                         smoothed_wz = 0.0
                         filtered_heading_deg *= 0.35
-                    elif precenter_reset:
-                        smoothed_wz = 0.0
-                        filtered_heading_deg *= 0.25
                     control_args.cruise_vx = target_vx
-                    control_offset_norm, control_heading_deg = runner.predict_track_state(
-                        filtered_offset_norm,
-                        filtered_heading_deg,
-                        previous_offset_norm,
-                        previous_heading_deg,
-                        predict_dt_s,
-                        frame_age_s,
-                        process_s,
-                        control_args,
-                    )
-                    control_offset_norm = runner.apply_centerline_drift_bias(
-                        control_offset_norm,
-                        filtered_offset_rate_norm_s,
+                    body_cmd, smoothed_wz, previous_reverse_error_norm, reverse_drift_streak = runner.compute_simple_reverse_track_command(
+                        centerline,
+                        width,
+                        mask.shape[0],
                         target_vx,
-                        self.direction_mode == "reverse",
+                        smoothed_wz,
+                        previous_reverse_error_norm,
+                        reverse_drift_streak,
+                        argparse.Namespace(
+                            target_center_offset_px=target_offset_px,
+                            vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
+                        ),
                         control_args,
                     )
-                    control_heading_deg = runner.apply_heading_drift_bias(
-                        control_heading_deg,
-                        filtered_heading_rate_deg_s,
-                        target_vx,
-                        self.direction_mode == "reverse",
-                        control_args,
-                    )
-                    body_cmd, smoothed_wz = runner.compute_track_command(
-                        offset_norm=control_offset_norm,
-                        heading_deg=control_heading_deg,
-                        cruise_vx=target_vx,
-                        smoothed_wz=smoothed_wz,
-                        args=control_args,
-                        previous_offset_norm=previous_offset_norm,
-                    )
-                    if target_vx < 0.0:
-                        body_cmd, smoothed_wz, previous_reverse_error_norm, reverse_drift_streak = runner.compute_simple_reverse_track_command(
-                            centerline,
-                            width,
-                            mask.shape[0],
-                            target_vx,
-                            smoothed_wz,
-                            previous_reverse_error_norm,
-                            reverse_drift_streak,
-                            argparse.Namespace(
-                                target_center_offset_px=target_offset_px,
-                                vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
-                            ),
-                            control_args,
-                        )
-                        body_cmd.wz *= float(args.reverse_wz_sign)
-                    else:
-                        previous_reverse_error_norm = 0.0
-                        reverse_drift_streak = 0
+                    body_cmd.wz *= float(args.reverse_wz_sign)
                     if obstacle_blocked:
                         smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                         body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
                     previous_offset_norm = filtered_offset_norm
                     previous_heading_deg = filtered_heading_deg
-                    previous_control_ts = process_done
                 else:
                     previous_reverse_error_norm = 0.0
                     reverse_drift_streak = 0
@@ -1764,8 +1694,6 @@ class PlantRowGUI:
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
                     filtered_heading_deg = runner.smooth_value(filtered_heading_deg, 0.0, min(args.heading_filter_alpha, 0.18))
-                    filtered_offset_rate_norm_s = runner.smooth_value(filtered_offset_rate_norm_s, 0.0, 0.30)
-                    filtered_heading_rate_deg_s = runner.smooth_value(filtered_heading_rate_deg_s, 0.0, 0.30)
                     if lost_frames >= args.lost_stop_frames:
                         body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
                     else:
@@ -1774,8 +1702,7 @@ class PlantRowGUI:
                             smoothed_wz=smoothed_wz,
                             args=control_args,
                         )
-                        if target_vx < 0.0:
-                            body_cmd.wz *= float(args.reverse_wz_sign)
+                        body_cmd.wz *= float(args.reverse_wz_sign)
                 if obstacle_blocked:
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                     body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
@@ -1784,6 +1711,8 @@ class PlantRowGUI:
                     float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 1.20))),
                     float(getattr(args, "min_effective_wz", 1.20)),
                 )
+                if abs(float(target_vx)) > 0.25:
+                    effective_min_wz = max(effective_min_wz, 1.5)
                 body_cmd.wz = runner.enforce_min_effective_wz_value(body_cmd.wz, effective_min_wz)
 
                 if sender is not None:
