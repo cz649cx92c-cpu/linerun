@@ -536,7 +536,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse", action="store_true", help="独立运行时直接进入倒车模式，不依赖 ROS drive_mode")
     parser.add_argument("--max-vx", type=float, default=0.35)
     parser.add_argument("--max-wz", type=float, default=1.6, help="最大角速度 deg/s")
-    parser.add_argument("--min-effective-wz", type=float, default=0.12, help="最小有效角速度补偿，非零小转向会被抬到该值")
+    parser.add_argument("--min-effective-wz", type=float, default=0.20, help="最小有效角速度补偿，非零小转向会被抬到该值")
     parser.add_argument("--forward-search-raw-limit", type=float, default=1.25, help="前进大偏差时 raw wz 的最大限幅")
     parser.add_argument("--reverse-search-raw-limit", type=float, default=1.45, help="倒车大偏差时 raw wz 的最大限幅")
     parser.add_argument("--forward-search-turn-limit", type=float, default=1.35, help="前进大偏差时允许的最大转向")
@@ -980,12 +980,14 @@ def apply_reverse_intersection_correction(
     reference_args: argparse.Namespace,
     args: argparse.Namespace,
 ) -> BodyCommand:
-    simple_cmd, _ = compute_simple_reverse_track_command(
+    simple_cmd, _, _, _ = compute_simple_reverse_track_command(
         centerline,
         width,
         height,
         body_cmd.vx,
         body_cmd.wz,
+        0.0,
+        0,
         reference_args,
         args,
     )
@@ -999,16 +1001,17 @@ def compute_simple_reverse_track_command(
     cruise_vx: float,
     smoothed_wz: float,
     previous_control_error_norm: float,
+    reverse_drift_streak: int,
     reference_args: argparse.Namespace,
     args: argparse.Namespace,
-) -> tuple[BodyCommand, float, float]:
+) -> tuple[BodyCommand, float, float, int]:
     if not centerline.found or centerline.top is None or centerline.bottom is None:
-        return BodyCommand(gear=args.gear, vx=cruise_vx, wz=0.0, vy=0.0), 0.0, 0.0
+        return BodyCommand(gear=args.gear, vx=cruise_vx, wz=0.0, vy=0.0), 0.0, 0.0, 0
 
     red_top = centerline_point_at_y(centerline, 0.0)
     red_bottom = centerline_point_at_y(centerline, float(height - 1))
     if red_top is None or red_bottom is None:
-        return BodyCommand(gear=args.gear, vx=cruise_vx, wz=0.0, vy=0.0), 0.0, 0.0
+        return BodyCommand(gear=args.gear, vx=cruise_vx, wz=0.0, vy=0.0), 0.0, 0.0, 0
     blue_bottom_x = vehicle_reference_x(width, height, float(height - 1), reference_args)
     blue_top_x = vehicle_reference_x(width, height, 0.0, reference_args)
     top_diff_norm = (float(red_top[0]) - blue_top_x) / max(1.0, float(width) * 0.5)
@@ -1030,8 +1033,8 @@ def compute_simple_reverse_track_command(
     blue_upper_x = vehicle_reference_x(width, height, upper_probe_y, reference_args)
     upper_diff_norm = (float(red_upper[0]) - blue_upper_x) / max(1.0, float(width) * 0.5)
     control_error_norm = (
-        float(getattr(args, "reverse_top_error_weight", 0.45)) * top_diff_norm
-        + (1.0 - float(getattr(args, "reverse_top_error_weight", 0.45))) * upper_diff_norm
+        float(getattr(args, "reverse_top_error_weight", 0.58)) * top_diff_norm
+        + (1.0 - float(getattr(args, "reverse_top_error_weight", 0.58))) * upper_diff_norm
     )
     heading_abs = abs(compute_heading_deg(centerline) - float(getattr(reference_args, "vehicle_direction_angle_deg", 0.0)))
     parallel_amount = 1.0 - linear_ramp(
@@ -1058,6 +1061,19 @@ def compute_simple_reverse_track_command(
         abs(control_error_norm),
     )
     error_delta_norm = control_error_norm - float(previous_control_error_norm)
+    drift_delta_start_norm = float(getattr(args, "reverse_drift_error_delta_norm", 0.012))
+    drift_streak_start_norm = float(getattr(args, "reverse_drift_streak_error_norm", 0.010))
+    if (
+        previous_control_error_norm * control_error_norm > 0.0
+        and abs(control_error_norm) > abs(previous_control_error_norm)
+        and abs(error_delta_norm) > drift_delta_start_norm
+        and abs(control_error_norm) > drift_streak_start_norm
+    ):
+        reverse_drift_streak = max(0, int(reverse_drift_streak)) + 1
+    elif previous_control_error_norm * control_error_norm <= 0.0 or abs(control_error_norm) <= drift_streak_start_norm * 0.5:
+        reverse_drift_streak = 0
+    else:
+        reverse_drift_streak = max(0, int(reverse_drift_streak) - 1)
     gain = float(getattr(args, "reverse_top_x_gain", 15.0))
     if bool(getattr(args, "reverse_force_turn_test", False)):
         threshold = max(0.0, float(getattr(args, "reverse_force_turn_threshold_norm", 0.015)))
@@ -1068,7 +1084,7 @@ def compute_simple_reverse_track_command(
             desired_geom_wz = -math.copysign(fixed_wz, control_error_norm)
     else:
         desired_geom_wz = -control_error_norm * gain
-    desired_geom_wz += -overlap_error_norm * float(getattr(args, "reverse_overlap_gain", 6.5))
+    desired_geom_wz += -overlap_error_norm * float(getattr(args, "reverse_overlap_gain", 7.5))
     if abs(overlap_error_norm) >= float(getattr(args, "reverse_overlap_start_norm", 0.004)):
         overlap_min_wz = abs(float(getattr(args, "reverse_overlap_min_wz", 0.18)))
         overlap_full_norm = max(
@@ -1135,10 +1151,15 @@ def compute_simple_reverse_track_command(
     if (
         previous_control_error_norm * control_error_norm > 0.0
         and abs(control_error_norm) > abs(previous_control_error_norm)
-        and abs(error_delta_norm) > float(getattr(args, "reverse_drift_error_delta_norm", 0.012))
+        and abs(error_delta_norm) > drift_delta_start_norm
     ):
-        drift_boost = abs(float(getattr(args, "reverse_drift_wz_boost", 0.10)))
-        desired_geom_wz += -math.copysign(drift_boost, control_error_norm)
+        streak_start = max(1, int(getattr(args, "reverse_drift_streak_start_frames", 3)))
+        if reverse_drift_streak >= streak_start:
+            drift_boost = abs(float(getattr(args, "reverse_drift_wz_boost", 0.10)))
+            max_extra = abs(float(getattr(args, "reverse_drift_streak_extra_wz", 0.18)))
+            full_frames = max(streak_start, int(getattr(args, "reverse_drift_streak_full_frames", 8)))
+            streak_amount = linear_ramp(float(reverse_drift_streak), float(streak_start), float(full_frames))
+            desired_geom_wz += -math.copysign(drift_boost + max_extra * streak_amount, control_error_norm)
     min_wz = abs(float(getattr(args, "reverse_top_x_min_wz", 0.0)))
     max_wz_geom = abs(float(getattr(args, "reverse_top_x_max_wz", 4.50)))
     if 0.0 < abs(desired_geom_wz) < min_wz:
@@ -1150,7 +1171,7 @@ def compute_simple_reverse_track_command(
     min_effective_wz = max(0.0, float(getattr(args, "min_effective_wz", getattr(args, "reverse_min_effective_wz", 0.12))))
     active_hold_error_norm = max(
         1e-4,
-        float(getattr(args, "reverse_active_hold_error_norm", 0.002)),
+        float(getattr(args, "reverse_active_hold_error_norm", 0.0012)),
     )
     if active_alignment_error_norm >= active_hold_error_norm:
         direction_source = desired_geom_wz
@@ -1174,6 +1195,14 @@ def compute_simple_reverse_track_command(
     speed_min_scale = float(np.clip(getattr(args, "reverse_speed_linear_min_scale", 0.35), 0.05, 1.0))
     turn_amount = float(np.clip(abs(smoothed_wz) / speed_full_wz, 0.0, 1.0))
     speed_scale = 1.0 - turn_amount * (1.0 - speed_min_scale)
+    offset_slow_amount = linear_ramp(
+        abs(control_error_norm),
+        float(getattr(args, "reverse_offset_slow_start_norm", 0.018)),
+        float(getattr(args, "reverse_offset_slow_full_norm", 0.080)),
+    )
+    offset_slow_min_scale = float(np.clip(getattr(args, "reverse_offset_slow_min_scale", 0.82), 0.05, 1.0))
+    if offset_slow_amount > 0.0:
+        speed_scale = min(speed_scale, (1.0 - offset_slow_amount) + offset_slow_amount * offset_slow_min_scale)
     vx_mag = clamp(abs(float(cruise_vx)) * speed_scale, 0.0, float(args.max_vx))
     body_cmd = BodyCommand(
         gear=args.gear,
@@ -1181,7 +1210,7 @@ def compute_simple_reverse_track_command(
         wz=smoothed_wz,
         vy=0.0,
     )
-    return body_cmd, smoothed_wz, control_error_norm
+    return body_cmd, smoothed_wz, control_error_norm, reverse_drift_streak
 
 
 def detect_center_obstacle_stop(
@@ -1903,7 +1932,7 @@ def compute_search_command(
         cruise_vx if abs(cruise_vx) > 1e-6 else 1.0,
     )
     wz = clamp(smoothed_wz, -1.2, 1.2)
-    if abs(wz) < 0.15:
+    if abs(wz) < 0.20:
         wz = 0.0
     return BodyCommand(
         gear=args.gear,
@@ -1911,6 +1940,16 @@ def compute_search_command(
         wz=wz,
         vy=0.0,
     )
+
+
+def enforce_min_effective_wz_value(wz: float, min_effective_wz: float) -> float:
+    min_effective_wz = max(0.0, float(min_effective_wz))
+    wz = float(wz)
+    if abs(wz) < 1e-9:
+        return 0.0
+    if 0.0 < abs(wz) < min_effective_wz:
+        return math.copysign(min_effective_wz, wz)
+    return wz
 
 
 def target_center_x(width: int, args: argparse.Namespace) -> float:
@@ -2022,6 +2061,7 @@ def make_overlay(
     frame_age_ms: float = 0.0,
     timing_detail: str = "",
     command_stale: bool = False,
+    sent_wz: float = 0.0,
     control_point: tuple[float, float] | None = None,
     obstacle_blocked: bool = False,
     obstacle_zone: tuple[int, int, int, int] | None = None,
@@ -2053,9 +2093,10 @@ def make_overlay(
         3,
         cv2.LINE_AA,
     )
+    display_wz = 0.0 if command_stale else float(sent_wz)
     details = (
         f"FPS {infer_fps:.1f}  off {offset_px:+.0f}px/{offset_norm:+.3f}  "
-        f"head {heading_deg:+.1f}  vx {body_cmd.vx:+.2f} wz {body_cmd.wz:+.1f}"
+        f"head {heading_deg:+.1f}  vx {body_cmd.vx:+.2f} wz {display_wz:+.1f}"
     )
     cv2.putText(
         overlay,
@@ -2067,13 +2108,61 @@ def make_overlay(
         2,
         cv2.LINE_AA,
     )
+    steer_origin = (42, 154)
+    steer_length = 56
+    steer_tip = 0.32
+    steer_color = (0, 0, 255)
+    steer_text = f"STEER {display_wz:+.2f}"
+    if display_wz > 1e-3:
+        cv2.arrowedLine(
+            overlay,
+            steer_origin,
+            (steer_origin[0] + steer_length, steer_origin[1]),
+            steer_color,
+            3,
+            cv2.LINE_AA,
+            0,
+            steer_tip,
+        )
+    elif display_wz < -1e-3:
+        cv2.arrowedLine(
+            overlay,
+            steer_origin,
+            (steer_origin[0] - steer_length, steer_origin[1]),
+            steer_color,
+            3,
+            cv2.LINE_AA,
+            0,
+            steer_tip,
+        )
+    else:
+        cv2.arrowedLine(
+            overlay,
+            steer_origin,
+            (steer_origin[0], steer_origin[1] - steer_length),
+            steer_color,
+            3,
+            cv2.LINE_AA,
+            0,
+            steer_tip,
+        )
+    cv2.putText(
+        overlay,
+        steer_text,
+        (steer_origin[0] + 22, steer_origin[1] - steer_length // 2 + 6),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        steer_color,
+        2,
+        cv2.LINE_AA,
+    )
     latency = f"infer {process_ms:.0f}ms  age {frame_age_ms:.0f}ms"
     if timing_detail:
         latency = f"{latency}  {timing_detail}"
     cv2.putText(
         overlay,
         latency,
-        (18, 108),
+        (18, 186),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.62,
         text_color,
@@ -2177,6 +2266,7 @@ def run_with_args(args: argparse.Namespace) -> int:
     lost_frames = 0
     previous_offset_norm = 0.0
     previous_reverse_error_norm = 0.0
+    reverse_drift_streak = 0
     previous_control_ts = 0.0
     obstacle_blocked = False
     obstacle_zone: tuple[int, int, int, int] | None = None
@@ -2358,18 +2448,20 @@ def run_with_args(args: argparse.Namespace) -> int:
                     previous_offset_norm=previous_offset_norm,
                 )
                 if mode_reverse:
-                    body_cmd, smoothed_wz, previous_reverse_error_norm = compute_simple_reverse_track_command(
+                    body_cmd, smoothed_wz, previous_reverse_error_norm, reverse_drift_streak = compute_simple_reverse_track_command(
                         centerline,
                         width,
                         height,
                         effective_cruise_vx,
                         smoothed_wz,
                         previous_reverse_error_norm,
+                        reverse_drift_streak,
                         reference_args,
                         control_args,
                     )
                 else:
                     previous_reverse_error_norm = 0.0
+                    reverse_drift_streak = 0
                 if obstacle_blocked:
                     smoothed_wz = smooth_value(smoothed_wz, 0.0, 0.70)
                     body_cmd = BodyCommand(gear=effective_gear, vx=0.0, wz=0.0, vy=0.0)
@@ -2378,6 +2470,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                 previous_control_ts = process_done
             else:
                 previous_reverse_error_norm = 0.0
+                reverse_drift_streak = 0
                 if mode_enable:
                     lost_frames += 1
                 smoothed_wz = smooth_value(smoothed_wz, 0.0, args.low_pass)
@@ -2401,6 +2494,11 @@ def run_with_args(args: argparse.Namespace) -> int:
                 body_cmd.wz *= float(args.forward_wz_sign)
             else:
                 body_cmd.wz *= float(args.reverse_wz_sign)
+            effective_min_wz = max(
+                float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 0.20))),
+                float(getattr(args, "min_effective_wz", 0.20)),
+            )
+            body_cmd.wz = enforce_min_effective_wz_value(body_cmd.wz, effective_min_wz)
 
             if ros_control is not None:
                 ros_control.publish(body_cmd)
@@ -2421,6 +2519,14 @@ def run_with_args(args: argparse.Namespace) -> int:
 
             runtime_fb = feedback.get("_runtime", {})
             command_stale = bool(runtime_fb.get("command_stale", False)) or process_too_slow
+            sent_wz = 0.0
+            try:
+                sent_wz = enforce_min_effective_wz_value(
+                    float(runtime_fb.get("sent_body_wz", 0.0)),
+                    effective_min_wz,
+                )
+            except Exception:
+                sent_wz = 0.0
             overlay = make_overlay(
                 frame=frame,
                 mask=mask,
@@ -2437,6 +2543,7 @@ def run_with_args(args: argparse.Namespace) -> int:
                 frame_age_ms=frame_age_s * 1000.0,
                 timing_detail=timing_detail,
                 command_stale=command_stale,
+                sent_wz=sent_wz,
                 control_point=control_point,
                 obstacle_blocked=obstacle_blocked,
                 obstacle_zone=obstacle_zone,

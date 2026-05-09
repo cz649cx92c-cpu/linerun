@@ -1573,6 +1573,7 @@ class PlantRowGUI:
             lost_frames = 0
             previous_offset_norm = 0.0
             previous_reverse_error_norm = 0.0
+            reverse_drift_streak = 0
             previous_control_ts = 0.0
             gui_preview_interval = 0.0 if args.gui_max_fps <= 0 else 1.0 / float(args.gui_max_fps)
             last_gui_preview_ts = 0.0
@@ -1732,13 +1733,14 @@ class PlantRowGUI:
                         previous_offset_norm=previous_offset_norm,
                     )
                     if target_vx < 0.0:
-                        body_cmd, smoothed_wz, previous_reverse_error_norm = runner.compute_simple_reverse_track_command(
+                        body_cmd, smoothed_wz, previous_reverse_error_norm, reverse_drift_streak = runner.compute_simple_reverse_track_command(
                             centerline,
                             width,
                             mask.shape[0],
                             target_vx,
                             smoothed_wz,
                             previous_reverse_error_norm,
+                            reverse_drift_streak,
                             argparse.Namespace(
                                 target_center_offset_px=target_offset_px,
                                 vehicle_direction_angle_deg=self.current_vehicle_direction_angle_deg(),
@@ -1748,6 +1750,7 @@ class PlantRowGUI:
                         body_cmd.wz *= float(args.reverse_wz_sign)
                     else:
                         previous_reverse_error_norm = 0.0
+                        reverse_drift_streak = 0
                     if obstacle_blocked:
                         smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                         body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
@@ -1756,6 +1759,7 @@ class PlantRowGUI:
                     previous_control_ts = process_done
                 else:
                     previous_reverse_error_norm = 0.0
+                    reverse_drift_streak = 0
                     lost_frames += 1
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, args.low_pass)
                     filtered_offset_norm = runner.smooth_value(filtered_offset_norm, 0.0, min(args.offset_filter_alpha, 0.20))
@@ -1776,11 +1780,26 @@ class PlantRowGUI:
                     smoothed_wz = runner.smooth_value(smoothed_wz, 0.0, 0.70)
                     body_cmd = runner.BodyCommand(gear=args.gear, vx=0.0, wz=0.0, vy=0.0)
 
+                effective_min_wz = max(
+                    float(getattr(control_args, "min_effective_wz", getattr(args, "min_effective_wz", 0.20))),
+                    float(getattr(args, "min_effective_wz", 0.20)),
+                )
+                body_cmd.wz = runner.enforce_min_effective_wz_value(body_cmd.wz, effective_min_wz)
+
                 if sender is not None:
                     sender.update(body_cmd, steering_cmd, io_cmd)
                     feedback = sender.feedback_snapshot()
                 else:
                     feedback = {}
+                runtime_fb = feedback.get("_runtime", {})
+                sent_wz = 0.0
+                try:
+                    sent_wz = runner.enforce_min_effective_wz_value(
+                        float(runtime_fb.get("sent_body_wz", 0.0)),
+                        effective_min_wz,
+                    )
+                except Exception:
+                    sent_wz = 0.0
 
                 frame_b64 = None
                 now_preview = time.perf_counter()
@@ -1800,7 +1819,8 @@ class PlantRowGUI:
                         process_ms=process_s * 1000.0,
                         frame_age_ms=frame_age_s * 1000.0,
                         timing_detail=timing_detail,
-                        command_stale=process_too_slow or bool(feedback.get("_runtime", {}).get("command_stale", False)),
+                        command_stale=process_too_slow or bool(runtime_fb.get("command_stale", False)),
+                        sent_wz=sent_wz,
                         control_point=control_point,
                         obstacle_blocked=obstacle_blocked,
                         obstacle_zone=obstacle_zone,
